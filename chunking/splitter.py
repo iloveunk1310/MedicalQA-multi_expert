@@ -45,18 +45,26 @@ def _greedy_merge(
 
 
 def _split_by_headings(text: str) -> list[str]:
-    """Split text at Markdown heading lines, keeping each heading with its following body."""
+    """Split text at Markdown heading lines, keeping consecutive headings with their following body."""
     sections: list[list[str]] = []
     current: list[str] = []
     for line in text.split("\n"):
-        if HEADING_RE.match(line) and current:
-            sections.append(current)
-            current = [line]
-        else:
-            current.append(line)
+        if HEADING_RE.match(line) and any(ln.strip() for ln in current):
+            has_body = any(not HEADING_RE.match(ln.strip()) for ln in current if ln.strip())
+            if has_body:
+                sections.append(current)
+                current = [line]
+                continue
+        current.append(line)
     if current:
         sections.append(current)
     return ["\n".join(sec).strip() for sec in sections if "\n".join(sec).strip()]
+
+
+def _is_heading_only_block(text: str) -> bool:
+    """Return True if all non-empty lines in text are Markdown headings."""
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    return bool(lines) and all(HEADING_RE.match(ln) for ln in lines)
 
 
 def _parse_blocks(text: str) -> list[tuple[str, Any]]:
@@ -98,7 +106,33 @@ def _parse_blocks(text: str) -> list[tuple[str, Any]]:
         i += 1
 
     flush_prose()
-    return blocks
+
+    # Merge standalone heading-only prose blocks into the immediately following prose block
+    merged_blocks: list[tuple[str, Any]] = []
+    idx = 0
+    while idx < len(blocks):
+        btype, bval = blocks[idx]
+        if btype == "prose" and _is_heading_only_block(bval):
+            heading_acc = [bval]
+            while (
+                idx + 1 < len(blocks)
+                and blocks[idx + 1][0] == "prose"
+                and _is_heading_only_block(blocks[idx + 1][1])
+            ):
+                idx += 1
+                heading_acc.append(blocks[idx][1])
+            if idx + 1 < len(blocks) and blocks[idx + 1][0] == "prose":
+                idx += 1
+                merged_blocks.append(
+                    ("prose", "\n\n".join(heading_acc) + "\n\n" + blocks[idx][1])
+                )
+            else:
+                merged_blocks.append(("prose", "\n\n".join(heading_acc)))
+        else:
+            merged_blocks.append((btype, bval))
+        idx += 1
+
+    return merged_blocks
 
 
 def _flatten_table_lines(lines: list[str]) -> str:
@@ -162,12 +196,12 @@ def _split_hard_words_with_fn(
     return pieces
 
 
-def _split_sentences_and_words(
+def _split_to_atomic_sentences_or_words(
     text: str,
     budget: int,
     length_fn: Callable[[str], int],
 ) -> list[str]:
-    """Level 4 (sentences) -> Level 5 (hard words) split with greedy merge."""
+    """Split text into atomic sentences (falling back to hard words) without greedy merging."""
     cleaned = text.strip()
     if not cleaned:
         return []
@@ -182,9 +216,21 @@ def _split_sentences_and_words(
                 sub_pieces.append(sent)
             else:
                 sub_pieces.extend(_split_hard_words_with_fn(sent, budget, length_fn))
-        return _greedy_merge(sub_pieces, budget, length_fn, sep=" ")
+        return sub_pieces
 
     return _split_hard_words_with_fn(cleaned, budget, length_fn)
+
+
+def _split_sentences_and_words(
+    text: str,
+    budget: int,
+    length_fn: Callable[[str], int],
+) -> list[str]:
+    """Level 4 (sentences) -> Level 5 (hard words) split with greedy merge."""
+    atomic = _split_to_atomic_sentences_or_words(text, budget, length_fn)
+    if len(atomic) <= 1:
+        return atomic
+    return _greedy_merge(atomic, budget, length_fn, sep=" ")
 
 
 def _split_table_block(
@@ -275,7 +321,28 @@ def split_text_recursive(
             sub_pieces = []
             for btype, bval in blocks:
                 if btype == "table":
-                    sub_pieces.extend(_split_table_block(bval, budget, length_fn))
+                    # If a heading-only piece sits right before this table, pull it into the table's 1st chunk if possible
+                    leading_h: list[str] = []
+                    while sub_pieces and _is_heading_only_block(sub_pieces[-1]):
+                        leading_h.insert(0, sub_pieces.pop())
+                    tbl_chunks = _split_table_block(bval, budget, length_fn)
+                    if leading_h:
+                        h_str = "\n\n".join(leading_h)
+                        if tbl_chunks and length_fn(f"{h_str}\n\n{tbl_chunks[0]}") <= budget:
+                            tbl_chunks[0] = f"{h_str}\n\n{tbl_chunks[0]}"
+                        else:
+                            # Re-split table reserving space on the first chunk for the heading
+                            h_cost = length_fn(f"{h_str}\n\n| |")
+                            if tbl_chunks and budget - h_cost >= 12:
+                                first_budget = max(12, budget - length_fn(h_str) - 2)
+                                head_tbl = _split_table_block(bval, first_budget, length_fn)
+                                if head_tbl and length_fn(f"{h_str}\n\n{head_tbl[0]}") <= budget:
+                                    tbl_chunks = [f"{h_str}\n\n{head_tbl[0]}"] + head_tbl[1:]
+                                else:
+                                    sub_pieces.append(h_str)
+                            else:
+                                sub_pieces.append(h_str)
+                    sub_pieces.extend(tbl_chunks)
                 else:
                     sub_pieces.extend(split_text_recursive(bval, budget, length_fn, _level=3))
             return _greedy_merge(sub_pieces, budget, length_fn, sep="\n\n")
@@ -290,7 +357,24 @@ def split_text_recursive(
                 if length_fn(ln) <= budget:
                     sub_pieces.append(ln)
                 else:
-                    sub_pieces.extend(split_text_recursive(ln, budget, length_fn, _level=4))
+                    # Keep any preceding standalone heading(s) attached to the opening sentence of ln
+                    leading_h: list[str] = []
+                    while sub_pieces and _is_heading_only_block(sub_pieces[-1]):
+                        leading_h.insert(0, sub_pieces.pop())
+                    atomic = _split_to_atomic_sentences_or_words(ln, budget, length_fn)
+                    if leading_h and atomic:
+                        h_block = "\n".join(leading_h)
+                        combined = f"{h_block}\n{atomic[0]}"
+                        if length_fn(combined) <= budget:
+                            sub_pieces.append(combined)
+                            sub_pieces.extend(_greedy_merge(atomic[1:], budget, length_fn, sep=" "))
+                        else:
+                            sub_pieces.append(h_block)
+                            sub_pieces.extend(_greedy_merge(atomic, budget, length_fn, sep=" "))
+                    else:
+                        if leading_h:
+                            sub_pieces.extend(leading_h)
+                        sub_pieces.extend(_greedy_merge(atomic, budget, length_fn, sep=" "))
             return _greedy_merge(sub_pieces, budget, length_fn, sep="\n")
 
     return _split_sentences_and_words(cleaned, budget, length_fn)

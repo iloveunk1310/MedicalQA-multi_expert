@@ -39,11 +39,21 @@ PROCEDURE_SECTION_NAMES: dict[str, str] = {
 }
 
 _HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
+_HEADING_ORDINAL_RE = re.compile(
+    r"^(?:(?:phần|mục|chương)\s+)?(?:[IVXLCDM]{1,6}|\d+(?:\.\d+)*|[A-Za-z])[\.\)\-:]\s*",
+    re.IGNORECASE,
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 _LEAKED_DOSAGE_RE = re.compile(
     r"\bDạng\s+(?:thuốc|dùng|bào\s*chế)\s+và\s+hàm\s*l\s*ư\s*ợ\s*n\s*g\b",
     re.IGNORECASE,
 )
+
+
+def _strip_heading_ordinal(text: str) -> str:
+    """Strip leading Roman/Arabic/letter section ordinals (e.g. 'I. ', '2. ') for dedup."""
+    stripped = _HEADING_ORDINAL_RE.sub("", text).strip(" :.-")
+    return stripped.lower() if stripped else text.strip(" :.-").lower()
 
 
 def _clean_text(value: Any) -> str:
@@ -103,12 +113,21 @@ def get_section_name(
 ) -> str:
     """Return section display name, optionally suffixed with active Markdown heading."""
     base = get_base_section_name(doc_type, section_key)
+    base_norm = base.strip().lower()
     if heading:
         raw_heading = _HEADING_PREFIX_RE.sub("", normalize_unicode(heading)).strip()
         raw_heading = _WHITESPACE_RE.sub(" ", raw_heading).strip()
-        if raw_heading and raw_heading.lower() != base.lower():
+        if (
+            raw_heading
+            and raw_heading.lower() != base_norm
+            and _strip_heading_ordinal(raw_heading) != base_norm
+        ):
             short_h = truncate_heading(raw_heading, max_chars=max_heading_chars)
-            if short_h and short_h.lower() != base.lower():
+            if (
+                short_h
+                and short_h.lower() != base_norm
+                and _strip_heading_ordinal(short_h) != base_norm
+            ):
                 return f"{base} > {short_h}"
     return base
 

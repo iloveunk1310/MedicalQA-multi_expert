@@ -11,7 +11,7 @@ import faiss
 import numpy as np
 import torch
 
-from evaluate import clean_records, evaluate_mcq
+from evaluate import clean_records, evaluate_mcq, evaluate_router_oracle
 from prompts import extract_option_pairs, format_mcq_prompt
 from rag.build_index import build_dense_index
 from rag.config import RAGConfig, RetrievalResult
@@ -281,8 +281,19 @@ class TestPrompts(unittest.TestCase):
         )
         self.assertIn("Tài liệu tham khảo:", p_list)
         self.assertIn("Amlodipin là thuốc chẹn kênh canxi", p_list)
+        self.assertIn("CHỈ mang tính chất tham khảo", p_list)
+        self.assertIn("bỏ qua tài liệu", p_list)
+        self.assertIn("tuyệt đối KHÔNG từ chối trả lời", p_list)
         self.assertIn("A. Amlodipin", p_list)
         self.assertIn('Định dạng bắt buộc: "Đáp án: <chữ cái>"', p_list)
+
+        p_empty_ctx = format_mcq_prompt(
+            "Câu hỏi không có ngữ cảnh?",
+            ["Một", "Hai"],
+            strategy="rag",
+            context="   ",
+        )
+        self.assertIn("(Không có tài liệu liên quan)", p_empty_ctx)
 
         p_dict = format_mcq_prompt(
             "Câu hỏi mẫu?",
@@ -487,6 +498,71 @@ class TestEvaluate(unittest.TestCase):
                 self.assertAlmostEqual(row["parse_fail_rate"], 0.25)
                 self.assertAlmostEqual(row["overall_accuracy"], 0.5)
                 self.assertAlmostEqual(row["parsed_accuracy"], round(2 / 3, 4))
+
+    def test_evaluate_router_oracle_paired_intersection_and_multi_expert(self) -> None:
+        # q1 (Easy): ZS right, RAG wrong, CoT wrong
+        # q2 (Easy): ZS right, RAG right, CoT wrong
+        # q3 (Hard): ZS wrong, RAG right, CoT wrong
+        # q4 (Hard): ZS wrong, RAG wrong, CoT right
+        # q_zs_only (Medium): only in zeroshot (must be excluded from intersection)
+        # q_rag_only (Medium): only in rag (must be excluded from intersection)
+        zs_rows = [
+            {"id": "q1", "difficulty": "Easy", "gold_answer": "A", "pred_answer": "A", "prompt_tokens": 100, "completion_tokens": 5, "model": "m1", "strategy": "zeroshot"},
+            {"id": "q2", "difficulty": "Easy", "gold_answer": "B", "pred_answer": "B", "prompt_tokens": 100, "completion_tokens": 5, "model": "m1", "strategy": "zeroshot"},
+            {"id": "q3", "difficulty": "Hard", "gold_answer": "C", "pred_answer": "A", "prompt_tokens": 100, "completion_tokens": 5, "model": "m1", "strategy": "zeroshot"},
+            {"id": "q4", "difficulty": "Hard", "gold_answer": "D", "pred_answer": None, "prompt_tokens": 100, "completion_tokens": 5, "model": "m1", "strategy": "zeroshot"},
+            {"id": "q_zs_only", "difficulty": "Medium", "gold_answer": "A", "pred_answer": "A", "prompt_tokens": 100, "completion_tokens": 5, "model": "m1", "strategy": "zeroshot"},
+        ]
+        rag_rows = [
+            {"id": "q1", "difficulty": "Easy", "gold_answer": "A", "pred_answer": "B", "prompt_tokens": 1000, "completion_tokens": 5, "model": "m1", "strategy": "rag"},
+            {"id": "q2", "difficulty": "Easy", "gold_answer": "B", "pred_answer": "B", "prompt_tokens": 1000, "completion_tokens": 5, "model": "m1", "strategy": "rag"},
+            {"id": "q3", "difficulty": "Hard", "gold_answer": "C", "pred_answer": "C", "prompt_tokens": 1000, "completion_tokens": 5, "model": "m1", "strategy": "rag"},
+            {"id": "q4", "difficulty": "Hard", "gold_answer": "D", "pred_answer": "A", "prompt_tokens": 1000, "completion_tokens": 5, "model": "m1", "strategy": "rag"},
+            {"id": "q_rag_only", "difficulty": "Medium", "gold_answer": "B", "pred_answer": "B", "prompt_tokens": 1000, "completion_tokens": 5, "model": "m1", "strategy": "rag"},
+        ]
+        cot_rows = [
+            {"id": "q1", "difficulty": "Easy", "gold_answer": "A", "pred_answer": "C", "prompt_tokens": 300, "completion_tokens": 100, "model": "m1", "strategy": "cot"},
+            {"id": "q2", "difficulty": "Easy", "gold_answer": "B", "pred_answer": "A", "prompt_tokens": 300, "completion_tokens": 100, "model": "m1", "strategy": "cot"},
+            {"id": "q3", "difficulty": "Hard", "gold_answer": "C", "pred_answer": "D", "prompt_tokens": 300, "completion_tokens": 100, "model": "m1", "strategy": "cot"},
+            {"id": "q4", "difficulty": "Hard", "gold_answer": "D", "pred_answer": "D", "prompt_tokens": 300, "completion_tokens": 100, "model": "m1", "strategy": "cot"},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res_dir = Path(tmpdir)
+            for fname, data in [
+                ("vm14k_zeroshot_m1.jsonl", zs_rows),
+                ("vm14k_rag_m1.jsonl", rag_rows),
+                ("vm14k_cot_m1.jsonl", cot_rows),
+            ]:
+                (res_dir / fname).write_text(
+                    "\n".join(json.dumps(r, ensure_ascii=False) for r in data) + "\n",
+                    encoding="utf-8",
+                )
+
+            df_oracle = evaluate_router_oracle(results_dir=res_dir)
+            self.assertIsNotNone(df_oracle)
+            self.assertTrue((res_dir / "summary_router_oracle.csv").exists())
+            self.assertTrue((res_dir / "summary_router_by_difficulty.csv").exists())
+
+            zs_rag = df_oracle[df_oracle["pair"] == "zeroshot -> rag"].iloc[0]
+            self.assertEqual(zs_rag["n_common"], 4)
+            self.assertAlmostEqual(zs_rag["base_acc"], 0.5)
+            self.assertAlmostEqual(zs_rag["alt_acc"], 0.5)
+            self.assertAlmostEqual(zs_rag["oracle_acc"], 0.75)
+            self.assertAlmostEqual(zs_rag["oracle_gain_over_base"], 0.25)
+            self.assertEqual(zs_rag["both_correct"], 1)
+            self.assertEqual(zs_rag["base_only_correct"], 1)
+            self.assertEqual(zs_rag["alt_only_correct"], 1)
+            self.assertEqual(zs_rag["both_wrong"], 1)
+            # Hard-only router picks ZS for Easy (2/2) + RAG for Hard (1/2) = 3/4 = 0.75
+            self.assertAlmostEqual(zs_rag["hard_router_acc"], 0.75)
+            # Token savings: hard router uses ZS (105) on Easy and RAG (1005) on Hard -> avg 555.0
+            self.assertAlmostEqual(zs_rag["avg_tokens_hard_router"], 555.0)
+
+            all_exp = df_oracle[df_oracle["pair"].str.startswith("all_experts(")].iloc[0]
+            self.assertEqual(all_exp["n_common"], 4)
+            self.assertAlmostEqual(all_exp["oracle_acc"], 1.0)
+            self.assertAlmostEqual(all_exp["oracle_gain_over_base"], 0.5)
 
 
 if __name__ == "__main__":

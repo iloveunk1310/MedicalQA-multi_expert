@@ -161,6 +161,17 @@ class TestPrefix(unittest.TestCase):
 
     def test_heading_suffix_dedup_and_truncation(self) -> None:
         self.assertEqual(get_section_name("clinical_guideline", "overview", "## Đại cương"), "Đại cương")
+        self.assertEqual(get_section_name("clinical_guideline", "overview", "## I. ĐẠI CƯƠNG"), "Đại cương")
+        self.assertEqual(get_section_name("clinical_guideline", "diagnosis", "## II.CHẨN ĐOÁN"), "Chẩn đoán")
+        self.assertEqual(get_section_name("clinical_guideline", "treatment_procedure", "## 2. Điều trị:"), "Điều trị")
+        self.assertEqual(
+            get_section_name("clinical_guideline", "indication_contraindication", "## II. CHỈ ĐỊNH"),
+            "Chỉ định - Chống chỉ định > II. CHỈ ĐỊNH",
+        )
+        self.assertEqual(
+            get_section_name("clinical_guideline", "overview", "## Di căn xa"),
+            "Đại cương > Di căn xa",
+        )
         self.assertEqual(
             get_section_name("clinical_guideline", "overview", "## 4.1. Đánh giá đau"),
             "Đại cương > 4.1. Đánh giá đau",
@@ -289,6 +300,42 @@ class TestSplitterRecursive(unittest.TestCase):
         self.assertEqual(len(word_chunks), 4)
         for ch in word_chunks:
             self.assertLessEqual(self._ws_len(ch), 15)
+
+    def test_leading_heading_merges_with_following_long_paragraph_and_table(self) -> None:
+        long_para = " ".join([f"Câu số {i} mô tả triệu chứng lâm sàng rõ ràng." for i in range(1, 15)])
+        raw = f"## 2. CHẨN ĐOÁN\n\n{long_para}"
+        chunks = split_text_recursive(raw, budget=30, length_fn=self._ws_len)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertLessEqual(self._ws_len(ch), 30)
+            non_empty = [ln.strip() for ln in ch.splitlines() if ln.strip()]
+            self.assertFalse(
+                all(ln.startswith("##") for ln in non_empty),
+                f"Found heading-only chunk: {ch!r}",
+            )
+
+        tbl_rows = "\n".join([f"| Thuốc_{i} | Liều {i} mg |" for i in range(1, 12)])
+        raw_tbl = f"## 3. Bảng thuốc\n\n| Thuốc | Liều |\n|---|---|\n{tbl_rows}"
+        tbl_chunks = split_text_recursive(raw_tbl, budget=35, length_fn=self._ws_len)
+        self.assertGreater(len(tbl_chunks), 1)
+        for ch in tbl_chunks:
+            self.assertLessEqual(self._ws_len(ch), 35)
+            non_empty = [ln.strip() for ln in ch.splitlines() if ln.strip()]
+            self.assertFalse(
+                all(ln.startswith("##") for ln in non_empty),
+                f"Found heading-only table chunk: {ch!r}",
+            )
+
+        stacked_headings = f"## 4. TIẾN TRIỂN\n\n## a. Tiến triển:\n\n{long_para}"
+        stacked_chunks = split_text_recursive(stacked_headings, budget=30, length_fn=self._ws_len)
+        self.assertGreater(len(stacked_chunks), 1)
+        for ch in stacked_chunks:
+            self.assertLessEqual(self._ws_len(ch), 30)
+            non_empty = [ln.strip() for ln in ch.splitlines() if ln.strip()]
+            self.assertFalse(
+                all(ln.startswith("##") for ln in non_empty),
+                f"Found stacked heading-only chunk: {ch!r}",
+            )
 
 
 class _NonlinearMockTokenizer:

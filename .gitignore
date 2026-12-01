@@ -1,0 +1,14 @@
+# Ignored per user request
+data/kb/
+.agents/
+results/
+openspec/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local secrets & env
+.env
+.env.*
