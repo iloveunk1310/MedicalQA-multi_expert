@@ -16,6 +16,7 @@ ghi kết quả ra results/<dataset>_<strategy>_<model_name>.jsonl
 """
 import argparse
 from datetime import datetime, timezone
+import gc
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -78,12 +79,22 @@ def _build_rag_query(item: dict[str, Any], query_mode: str = "question") -> str:
     return question
 
 
+def _clear_cuda_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _log_error_record(
     error_path: Path,
     item_id: Any,
     model_name: str,
     strategy: str,
-    error: Exception,
+    error: Any,
 ) -> None:
     error_path.parent.mkdir(parents=True, exist_ok=True)
     entry = {
@@ -107,28 +118,37 @@ def _generate_batch_resilient(
     model_name: str,
     strategy: str,
 ) -> list[tuple[Any, dict[str, Any]]]:
-    """Gọi generate_batch; nếu lỗi thì fallback từng câu, chỉ ghi log lỗi sang file riêng."""
+    """Gọi generate_batch; nếu lỗi thì dọn VRAM/traceback rồi fallback từng câu."""
+    batch_err_msg: str | None = None
     try:
         results = client.generate_batch(prompts)
         return list(zip(batch_entries, results))
     except Exception as batch_exc:
-        if len(batch_entries) <= 1:
-            if batch_entries:
-                _log_error_record(
-                    error_path, id_getter(batch_entries[0]), model_name, strategy, batch_exc
-                )
-            return []
+        batch_err_msg = str(batch_exc)
 
-        rescued: list[tuple[Any, dict[str, Any]]] = []
-        for entry, prompt in zip(batch_entries, prompts):
-            try:
-                res = client.generate(prompt)
-                rescued.append((entry, res))
-            except Exception as item_exc:
-                _log_error_record(
-                    error_path, id_getter(entry), model_name, strategy, item_exc
-                )
-        return rescued
+    _clear_cuda_cache()
+    if len(batch_entries) <= 1:
+        if batch_entries:
+            _log_error_record(
+                error_path, id_getter(batch_entries[0]), model_name, strategy, batch_err_msg
+            )
+        return []
+
+    rescued: list[tuple[Any, dict[str, Any]]] = []
+    for entry, prompt in zip(batch_entries, prompts):
+        item_err_msg: str | None = None
+        try:
+            res = client.generate(prompt)
+            rescued.append((entry, res))
+            continue
+        except Exception as item_exc:
+            item_err_msg = str(item_exc)
+
+        _clear_cuda_cache()
+        _log_error_record(
+            error_path, id_getter(entry), model_name, strategy, item_err_msg
+        )
+    return rescued
 
 
 def run_vm14k(

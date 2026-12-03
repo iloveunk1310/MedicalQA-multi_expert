@@ -18,6 +18,16 @@ from dataclasses import dataclass
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 
+def _clear_cuda_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 @dataclass
 class ModelConfig:
     name: str
@@ -87,10 +97,8 @@ class LLMClient:
         """Giải phóng VRAM — gọi giữa các model khi chạy nhiều model local
         tuần tự trong CÙNG một phiên Colab/Kaggle, tránh OOM ở model sau."""
         if self.cfg.backend == "local_hf":
-            import torch
             del self.model
-            gc.collect()
-            torch.cuda.empty_cache()
+            _clear_cuda_cache()
 
     @retry(stop=stop_after_attempt(4), wait=wait_exponential(multiplier=2, min=2, max=30))
     def _call_openai_compatible(self, prompt: str) -> dict:
@@ -127,31 +135,42 @@ class LLMClient:
             )
             for p in prompts
         ]
-        inputs = self.tokenizer(
-            chat_prompts, return_tensors="pt", padding=True, truncation=True,
-        ).to(self.model.device)
-        with torch.no_grad():
-            out = self.model.generate(
-                **inputs,
-                max_new_tokens=self.cfg.max_tokens,
-                do_sample=self.cfg.temperature > 0,
-                temperature=max(self.cfg.temperature, 1e-5),
-                pad_token_id=self.tokenizer.pad_token_id,
-            )
-        latency = time.time() - t0
-        input_len = inputs["input_ids"].shape[1]
-        results = []
-        for i in range(len(prompts)):
-            text = self.tokenizer.decode(out[i][input_len:], skip_special_tokens=True)
-            n_prompt_tok = int(inputs["attention_mask"][i].sum())
-            n_completion_tok = out.shape[1] - input_len
-            results.append({
-                "text": text,
-                "latency_sec": latency / len(prompts),  # chia đều cho batch để so sánh công bằng
-                "prompt_tokens": n_prompt_tok,
-                "completion_tokens": n_completion_tok,
-            })
-        return results
+        inputs = None
+        out = None
+        oom_or_err = False
+        try:
+            inputs = self.tokenizer(
+                chat_prompts, return_tensors="pt", padding=True, truncation=True,
+            ).to(self.model.device)
+            with torch.no_grad():
+                out = self.model.generate(
+                    **inputs,
+                    max_new_tokens=self.cfg.max_tokens,
+                    do_sample=self.cfg.temperature > 0,
+                    temperature=max(self.cfg.temperature, 1e-5),
+                    pad_token_id=self.tokenizer.pad_token_id,
+                )
+            latency = time.time() - t0
+            input_len = inputs["input_ids"].shape[1]
+            results = []
+            for i in range(len(prompts)):
+                text = self.tokenizer.decode(out[i][input_len:], skip_special_tokens=True)
+                n_prompt_tok = int(inputs["attention_mask"][i].sum())
+                n_completion_tok = out.shape[1] - input_len
+                results.append({
+                    "text": text,
+                    "latency_sec": latency / len(prompts),  # chia đều cho batch để so sánh công bằng
+                    "prompt_tokens": n_prompt_tok,
+                    "completion_tokens": n_completion_tok,
+                })
+            return results
+        except Exception:
+            oom_or_err = True
+            raise
+        finally:
+            del inputs, out
+            if oom_or_err:
+                _clear_cuda_cache()
 
     def generate(self, prompt: str) -> dict:
         if self.cfg.backend == "openai_compatible":
