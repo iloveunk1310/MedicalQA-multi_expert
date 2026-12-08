@@ -73,3 +73,54 @@
   resume sẽ tự bỏ qua phần đã xong.
 - Chạy `evaluate.py` sau khi tải `results/` về máy cá nhân cũng được — không
   bắt buộc chạy trên Colab/Kaggle vì bước này không cần GPU.
+
+## Chạy Ablation Hybrid RAG + Rerank + Cutoff (VM14K)
+
+1. **Dựng chỉ mục BM25** (chỉ 1 lần, cùng với dense index trong `data/kb/index`):
+   ```bash
+   python -m rag.build_bm25 --kb-dir data/kb --index-dir data/kb/index
+   ```
+
+2. **Khuyến nghị tránh OOM trên Colab T4 (15 GB VRAM):**
+   - Đặt biến môi trường trước khi chạy:
+     ```bash
+     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+     ```
+   - Giữ `max_tokens: 32` cho VM14K MCQ trong `configs/models.yaml` và luôn truyền `--model_name <tên_model>`.
+   - `hybrid_rag` tự động chạy 2 pha: Pha 1 truy xuất + rerank và ghi cache `.retrieval.jsonl`, giải phóng VRAM hoàn toàn (`unload()` + `empty_cache()`), rồi Pha 2 mới nạp LLM. Nếu cần an toàn tuyệt đối có thể thêm `--rerank_device cpu`.
+
+3. **5 run ablation (cùng `--vm14k_path test/data-processed-shuffled0.jsonl`):**
+   ```bash
+   # 1. Dense + Rerank
+   python run_pilot.py --dataset vm14k --strategy hybrid_rag --retrieval_mode dense \
+       --rerank --run_tag dense_rr --vm14k_path test/data-processed-shuffled0.jsonl \
+       --sample_per_level 2000 --model_name gemma3-12b
+
+   # 2. BM25 thuần
+   python run_pilot.py --dataset vm14k --strategy hybrid_rag --retrieval_mode bm25 \
+       --no-rerank --run_tag bm25 --vm14k_path test/data-processed-shuffled0.jsonl \
+       --sample_per_level 2000 --model_name gemma3-12b
+
+   # 3. Hybrid RRF (không rerank)
+   python run_pilot.py --dataset vm14k --strategy hybrid_rag --retrieval_mode hybrid \
+       --no-rerank --run_tag hybrid --vm14k_path test/data-processed-shuffled0.jsonl \
+       --sample_per_level 2000 --model_name gemma3-12b
+
+   # 4. Hybrid + Rerank (không cutoff -> thu top_rerank_score để quét ngưỡng)
+   python run_pilot.py --dataset vm14k --strategy hybrid_rag --retrieval_mode hybrid \
+       --rerank --run_tag hybrid_rr --vm14k_path test/data-processed-shuffled0.jsonl \
+       --sample_per_level 2000 --model_name gemma3-12b
+
+   # Quét ngưỡng offline (không cần chạy lại LLM) để tìm t*
+   python evaluate.py --results_dir results --cutoff_sweep \
+       --sweep_hybrid results/vm14k_hybrid_rag-hybrid_rr_gemma3-12b.jsonl \
+       --sweep_zeroshot results/vm14k_zeroshot_gemma3-12b.jsonl \
+       --dev_ratio 0.2 --seed 42
+
+   # 5. Hybrid + Rerank + Cutoff t* (tái sử dụng cache từ run 4, chỉ chạy Pha 2 sinh LLM)
+   python run_pilot.py --dataset vm14k --strategy hybrid_rag --retrieval_mode hybrid \
+       --rerank --rag_score_threshold <t*> --run_tag hybrid_rr_t \
+       --retrieval_cache results/vm14k_hybrid_rag-hybrid_rr_gemma3-12b.retrieval.jsonl \
+       --vm14k_path test/data-processed-shuffled0.jsonl \
+       --sample_per_level 2000 --model_name gemma3-12b
+   ```

@@ -12,8 +12,10 @@ import glob
 import itertools
 import json
 from pathlib import Path
-from typing import Any, Optional
+import random
+from typing import Any, Optional, Sequence
 
+import numpy as np
 import pandas as pd
 
 RESULTS_DIR = Path("results")
@@ -56,13 +58,35 @@ def clean_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
     return deduped, n_errors
 
 
+def _list_result_files(results_dir: Path, prefix: str) -> list[str]:
+    return sorted(
+        fp
+        for fp in glob.glob(str(results_dir / f"{prefix}*.jsonl"))
+        if not fp.endswith(".errors.jsonl") and not fp.endswith(".retrieval.jsonl")
+    )
+
+
+def _strategy_label(records: list[dict[str, Any]]) -> str:
+    strategy = str(records[0]["strategy"])
+    run_tag = records[0].get("run_tag")
+    if isinstance(run_tag, str) and run_tag.strip():
+        return f"{strategy}:{run_tag.strip()}"
+    return strategy
+
+
+def _strategy_priority(label: str) -> int:
+    if label == "hybrid_rag" or label.startswith("hybrid_rag:"):
+        return 0
+    if label == "rag" or label.startswith("rag:"):
+        return 1
+    if label == "cot" or label.startswith("cot:"):
+        return 2
+    return 3
+
+
 def evaluate_mcq(results_dir: Path = RESULTS_DIR):
     results_dir = Path(results_dir)
-    files = sorted(
-        fp
-        for fp in glob.glob(str(results_dir / "vm14k_*.jsonl"))
-        if not fp.endswith(".errors.jsonl")
-    )
+    files = _list_result_files(results_dir, "vm14k_")
     if not files:
         print("Không tìm thấy kết quả VM14K trong results/")
         return None
@@ -74,7 +98,8 @@ def evaluate_mcq(results_dir: Path = RESULTS_DIR):
         if not records:
             continue
         model = records[0]["model"]
-        strategy = records[0]["strategy"]
+        base_strategy = str(records[0]["strategy"])
+        strategy = _strategy_label(records)
 
         df = pd.DataFrame(records)
         is_parse_fail = df["pred_answer"].isna() | (
@@ -101,6 +126,24 @@ def evaluate_mcq(results_dir: Path = RESULTS_DIR):
         else:
             avg_tokens = None
 
+        fallback_rate = None
+        acc_fallback = None
+        acc_with_context = None
+        if base_strategy == "hybrid_rag" and "rag_fallback" in df:
+            fb_mask = df["rag_fallback"].fillna(False).astype(bool)
+            ctx_mask = ~fb_mask
+            fallback_rate = round(float(fb_mask.mean()), 4)
+            acc_fallback = (
+                round(float(is_correct[fb_mask].mean()), 4)
+                if bool(fb_mask.any())
+                else None
+            )
+            acc_with_context = (
+                round(float(is_correct[ctx_mask].mean()), 4)
+                if bool(ctx_mask.any())
+                else None
+            )
+
         row = {
             "model": model,
             "strategy": strategy,
@@ -111,6 +154,9 @@ def evaluate_mcq(results_dir: Path = RESULTS_DIR):
             "n_errors": n_errors,
             "avg_latency_sec": round(float(avg_latency), 2) if pd.notna(avg_latency) else None,
             "avg_tokens_per_q": round(float(avg_tokens), 1) if pd.notna(avg_tokens) else None,
+            "fallback_rate": fallback_rate,
+            "acc_fallback": acc_fallback,
+            "acc_with_context": acc_with_context,
             "n_questions": len(df),
         }
         # Accuracy breakdown theo difficulty — cốt lõi để sau này validate router
@@ -159,11 +205,7 @@ def _mean_or_none(vals: list[Optional[float]], ndigits: int = 1) -> Optional[flo
 def evaluate_router_oracle(results_dir: Path = RESULTS_DIR):
     """Tính đánh giá cặp trên phần giao id, ma trận 2x2 và cận trên Oracle Router."""
     results_dir = Path(results_dir)
-    files = sorted(
-        fp
-        for fp in glob.glob(str(results_dir / "vm14k_*.jsonl"))
-        if not fp.endswith(".errors.jsonl")
-    )
+    files = _list_result_files(results_dir, "vm14k_")
     if not files:
         return None
 
@@ -174,7 +216,7 @@ def evaluate_router_oracle(results_dir: Path = RESULTS_DIR):
         if not records:
             continue
         model = str(records[0]["model"])
-        strategy = str(records[0]["strategy"])
+        strategy = _strategy_label(records)
         rec_map: dict[Any, dict[str, Any]] = {}
         for rec in records:
             qid = rec.get("id")
@@ -186,8 +228,6 @@ def evaluate_router_oracle(results_dir: Path = RESULTS_DIR):
     oracle_rows: list[dict[str, Any]] = []
     diff_rows: list[dict[str, Any]] = []
 
-    strategy_priority = {"rag": 0, "cot": 1}
-
     for model in sorted(by_model):
         strat_maps = by_model[model]
         if len(strat_maps) < 2:
@@ -196,7 +236,7 @@ def evaluate_router_oracle(results_dir: Path = RESULTS_DIR):
         if "zeroshot" in strat_maps:
             alts = sorted(
                 (s for s in strat_maps if s != "zeroshot"),
-                key=lambda s: (strategy_priority.get(s, 2), s),
+                key=lambda s: (_strategy_priority(s), s),
             )
             pairs = [("zeroshot", alt) for alt in alts]
         else:
@@ -317,7 +357,7 @@ def evaluate_router_oracle(results_dir: Path = RESULTS_DIR):
         if len(strat_maps) >= 3:
             sorted_strats = sorted(
                 strat_maps,
-                key=lambda s: (0 if s == "zeroshot" else 1 + strategy_priority.get(s, 2), s),
+                key=lambda s: (0 if s == "zeroshot" else 1 + _strategy_priority(s), s),
             )
             common_all = sorted(
                 set.intersection(*(set(strat_maps[s]) for s in sorted_strats)),
@@ -397,11 +437,7 @@ def clean_cot_prediction(text: str) -> str:
 
 def evaluate_abstractive(results_dir: Path = RESULTS_DIR):
     results_dir = Path(results_dir)
-    files = sorted(
-        fp
-        for fp in glob.glob(str(results_dir / "vimedaqa_*.jsonl"))
-        if not fp.endswith(".errors.jsonl")
-    )
+    files = _list_result_files(results_dir, "vimedaqa_")
     if not files:
         print("Không tìm thấy kết quả ViMedAQA trong results/")
         return None
@@ -478,6 +514,183 @@ def evaluate_abstractive(results_dir: Path = RESULTS_DIR):
     return out
 
 
+def _stratified_dev_test_split(
+    common_ids: list[Any],
+    hybrid_map: dict[Any, dict[str, Any]],
+    zs_map: dict[Any, dict[str, Any]],
+    dev_ratio: float,
+    seed: int,
+) -> tuple[list[Any], list[Any]]:
+    by_diff: dict[str, list[Any]] = defaultdict(list)
+    for qid in common_ids:
+        diff = str(
+            hybrid_map[qid].get("difficulty")
+            or zs_map[qid].get("difficulty")
+            or "UNKNOWN"
+        )
+        by_diff[diff].append(qid)
+
+    rng = random.Random(seed)
+    dev_ids: list[Any] = []
+    test_ids: list[Any] = []
+    for diff in sorted(by_diff):
+        bucket = list(by_diff[diff])
+        rng.shuffle(bucket)
+        if len(bucket) >= 2:
+            n_dev = max(1, min(len(bucket) - 1, int(round(len(bucket) * dev_ratio))))
+        else:
+            n_dev = 1 if dev_ratio >= 0.5 else 0
+        dev_ids.extend(bucket[:n_dev])
+        test_ids.extend(bucket[n_dev:])
+
+    if not dev_ids and len(test_ids) >= 2:
+        dev_ids.append(test_ids.pop(0))
+    if not test_ids and len(dev_ids) >= 2:
+        test_ids.append(dev_ids.pop())
+    return dev_ids, test_ids
+
+
+def _parse_threshold_values(raw_vals: Optional[Sequence[Any]]) -> Optional[list[float]]:
+    if raw_vals is None:
+        return None
+    out: list[float] = []
+    for item in raw_vals:
+        if isinstance(item, (int, float)):
+            out.append(float(item))
+        else:
+            for part in str(item).split(","):
+                s = part.strip()
+                if s:
+                    out.append(float(s))
+    return out
+
+
+def run_cutoff_sweep(
+    hybrid_path: Path,
+    zeroshot_path: Path,
+    out_dir: Path,
+    dev_ratio: float = 0.2,
+    seed: int = 42,
+    thresholds: Optional[Sequence[float]] = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Simulate rerank-score cutoff offline on paired (hybrid_rag, zeroshot) files."""
+    if not (0.0 < dev_ratio < 1.0):
+        raise ValueError(f"dev_ratio must be in (0, 1); got {dev_ratio}.")
+
+    hybrid_path = Path(hybrid_path)
+    zeroshot_path = Path(zeroshot_path)
+    out_dir = Path(out_dir)
+
+    hyb_records, _ = clean_records(load_jsonl(hybrid_path))
+    zs_records, _ = clean_records(load_jsonl(zeroshot_path))
+
+    hybrid_map = {r["id"]: r for r in hyb_records if r.get("id") is not None}
+    zs_map = {r["id"]: r for r in zs_records if r.get("id") is not None}
+    common_ids = sorted(set(hybrid_map) & set(zs_map), key=str)
+    if len(common_ids) < 2:
+        raise ValueError(
+            f"Cần ít nhất 2 id chung giữa '{hybrid_path}' và '{zeroshot_path}'; hiện có {len(common_ids)}."
+        )
+
+    valid_scores = [
+        float(hybrid_map[qid]["top_rerank_score"])
+        for qid in common_ids
+        if hybrid_map[qid].get("top_rerank_score") is not None
+    ]
+    if not valid_scores:
+        raise ValueError(
+            f"Tệp '{hybrid_path}' có top_rerank_score toàn null. "
+            "Cần chạy lại hybrid_rag với --rerank bật trước khi quét ngưỡng."
+        )
+
+    dev_ids, test_ids = _stratified_dev_test_split(
+        common_ids, hybrid_map, zs_map, dev_ratio=dev_ratio, seed=seed
+    )
+
+    if thresholds is not None:
+        grid = sorted({float(t) for t in thresholds})
+    else:
+        fixed = [round(i * 0.05, 4) for i in range(20)]
+        deciles = [round(float(v), 6) for v in np.percentile(valid_scores, list(range(10, 100, 10)))]
+        grid = sorted({*fixed, *deciles})
+
+    if not grid:
+        raise ValueError("Danh sách ngưỡng quét rỗng.")
+
+    def _eval_subset(qids: list[Any], thr: float) -> tuple[float, float, Optional[float]]:
+        correct_cnt = 0
+        fb_cnt = 0
+        toks: list[Optional[float]] = []
+        for qid in qids:
+            h_rec = hybrid_map[qid]
+            z_rec = zs_map[qid]
+            sc = h_rec.get("top_rerank_score")
+            use_fb = (sc is None) or (float(sc) < thr)
+            chosen = z_rec if use_fb else h_rec
+            correct_cnt += int(_is_record_correct(chosen))
+            fb_cnt += int(use_fb)
+            toks.append(_record_tokens(chosen))
+        n = len(qids)
+        return (
+            round(correct_cnt / n, 4),
+            round(fb_cnt / n, 4),
+            _mean_or_none(toks, ndigits=1),
+        )
+
+    rows: list[dict[str, Any]] = []
+    for t in grid:
+        acc_dev, fb_dev, tok_dev = _eval_subset(dev_ids, t)
+        acc_test, fb_test, tok_test = _eval_subset(test_ids, t)
+        acc_all, fb_all, tok_all = _eval_subset(common_ids, t)
+        rows.append(
+            {
+                "threshold": t,
+                "acc_dev": acc_dev,
+                "acc_test": acc_test,
+                "acc_all": acc_all,
+                "fallback_rate": fb_all,
+                "fallback_rate_dev": fb_dev,
+                "fallback_rate_test": fb_test,
+                "mean_tokens": tok_all,
+                "mean_tokens_dev": tok_dev,
+                "mean_tokens_test": tok_test,
+            }
+        )
+
+    # Best on dev; tie-break in favor of larger threshold (fewer tokens)
+    best_row = max(rows, key=lambda r: (r["acc_dev"], r["threshold"]))
+    selection = {
+        "selected_threshold": best_row["threshold"],
+        "acc_dev": best_row["acc_dev"],
+        "acc_test": best_row["acc_test"],
+        "acc_all": best_row["acc_all"],
+        "fallback_rate": best_row["fallback_rate"],
+        "fallback_rate_test": best_row["fallback_rate_test"],
+        "mean_tokens": best_row["mean_tokens"],
+        "mean_tokens_test": best_row["mean_tokens_test"],
+        "dev_ratio": dev_ratio,
+        "seed": seed,
+        "n_common": len(common_ids),
+        "n_dev": len(dev_ids),
+        "n_test": len(test_ids),
+        "hybrid_file": str(hybrid_path),
+        "zeroshot_file": str(zeroshot_path),
+    }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame(rows)
+    df.to_csv(out_dir / "summary_cutoff_sweep.csv", index=False)
+    with (out_dir / "cutoff_selection.json").open("w", encoding="utf-8") as f:
+        json.dump(selection, f, ensure_ascii=False, indent=2)
+
+    print(
+        f"\n=== CUTOFF SWEEP (n={len(common_ids)}, dev={len(dev_ids)}, test={len(test_ids)}, seed={seed}) ==="
+    )
+    print(df.to_string(index=False))
+    print(f"\n[SELECTED] t*={selection['selected_threshold']} | acc_dev={selection['acc_dev']} | acc_test={selection['acc_test']} | fallback_rate={selection['fallback_rate']}")
+    return df, selection
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Tổng hợp kết quả đánh giá VM14K / ViMedAQA và Oracle Router.")
     ap.add_argument("--results_dir", default=str(RESULTS_DIR), help="Thư mục chứa các file kết quả .jsonl")
@@ -486,13 +699,31 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Bỏ qua phần đánh giá ViMedAQA (hữu ích khi chỉ đánh giá VM14K + Router trên Colab)",
     )
+    ap.add_argument("--cutoff_sweep", action="store_true", help="Quét ngưỡng cutoff offline trên cặp hybrid_rag + zeroshot")
+    ap.add_argument("--sweep_hybrid", default=None, help="Đường dẫn file kết quả hybrid_rag (không cutoff, có top_rerank_score)")
+    ap.add_argument("--sweep_zeroshot", default=None, help="Đường dẫn file kết quả zeroshot cùng model")
+    ap.add_argument("--dev_ratio", type=float, default=0.2)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--thresholds", nargs="+", default=None, help="Danh sách ngưỡng tùy chọn (vd: 0.1 0.3 0.5)")
     return ap.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
     res_dir = Path(args.results_dir)
-    evaluate_mcq(res_dir)
-    evaluate_router_oracle(res_dir)
-    if not args.skip_abstractive:
-        evaluate_abstractive(res_dir)
+    if args.cutoff_sweep:
+        if not args.sweep_hybrid or not args.sweep_zeroshot:
+            raise ValueError("--cutoff_sweep yêu cầu cả --sweep_hybrid và --sweep_zeroshot.")
+        run_cutoff_sweep(
+            hybrid_path=Path(args.sweep_hybrid),
+            zeroshot_path=Path(args.sweep_zeroshot),
+            out_dir=res_dir,
+            dev_ratio=args.dev_ratio,
+            seed=args.seed,
+            thresholds=_parse_threshold_values(args.thresholds),
+        )
+    else:
+        evaluate_mcq(res_dir)
+        evaluate_router_oracle(res_dir)
+        if not args.skip_abstractive:
+            evaluate_abstractive(res_dir)

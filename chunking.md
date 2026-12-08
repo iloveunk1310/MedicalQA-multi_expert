@@ -159,3 +159,11 @@ Vì file `evaluate.py` của bạn đã được thiết kế để tự động
 python evaluate.py
 ```
 File `results/summary_mcq.csv` sẽ tự động xuất hiện thêm dòng `rag` đặt ngay cạnh dòng `zeroshot` và `cot`, giúp bạn nhìn thấy ngay mức tăng điểm trên từng chuyên khoa và từng mức độ khó của bộ dữ liệu vừa thu thập!
+
+---
+
+### Ghi chú kiểm thử Reranker (`BAAI/bge-reranker-v2-m3`) trên 3 câu mẫu VM14K
+- Kiểm tra trên `test/data-processed-shuffled0.jsonl` (3 câu đầu, `retrieval_mode="hybrid"`, `rerank_pool=20`, `query_mode="question_options"`, `device=cuda`):
+  - Truy xuất Hybrid không rerank: `0.569s` tổng (`0.190s/câu`).
+  - Truy xuất Hybrid + Cross-Encoder rerank (bao gồm CUDA warmup ở lần chạy đầu): `71.312s` tổng (`23.771s/câu`).
+  - Điểm `rerank_score` (sigmoid) nằm trong `[0, 1]`; câu liên quan trực tiếp (vd. *Sỏi thận tiết niệu* đạt `0.9172`) được đẩy lên top-1, trong khi các câu thiếu ngữ cảnh khớp chỉ đạt `0.11–0.19`, xác nhận tính hợp lý của cơ chế cutoff.
