@@ -13,7 +13,7 @@ import pandas as pd
 import torch
 
 from evaluate import evaluate_mcq, evaluate_router_oracle, run_cutoff_sweep
-
+from model_wrappers import ModelConfig
 from prompts import format_mcq_prompt
 from rag.bm25 import BM25Index, bm25_tokenize_doc, bm25_tokenize_query
 from rag.build_bm25 import build_bm25_index
@@ -577,6 +577,58 @@ class TestRunPilotHybridCLI(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             run_pilot.build_rag_config_from_args(args_bad)
+
+    def test_model_config_cli_overrides(self) -> None:
+        base = [
+            ModelConfig(
+                name="m1",
+                backend="local_hf",
+                model_id="org/m1",
+                max_tokens=1024,
+                quantization=None,
+                batch_size=8,
+            )
+        ]
+
+        # No overrides -> preserved
+        args_none = run_pilot.parse_args(["--dataset", "vm14k", "--strategy", "zeroshot"])
+        out_none = run_pilot.apply_model_config_overrides(base, args_none)
+        self.assertEqual(out_none[0].batch_size, 8)
+        self.assertIsNone(out_none[0].quantization)
+        self.assertEqual(out_none[0].max_tokens, 1024)
+
+        # Override batch_size, quantization, max_tokens
+        args_set = run_pilot.parse_args(
+            [
+                "--dataset",
+                "vm14k",
+                "--strategy",
+                "hybrid_rag",
+                "--batch_size",
+                "2",
+                "--quantization",
+                "4bit",
+                "--max_tokens",
+                "32",
+            ]
+        )
+        out_set = run_pilot.apply_model_config_overrides(base, args_set)
+        self.assertEqual(out_set[0].batch_size, 2)
+        self.assertEqual(out_set[0].quantization, "4bit")
+        self.assertEqual(out_set[0].max_tokens, 32)
+
+        # --quantization none clears existing quantization to None
+        args_clear = run_pilot.parse_args(
+            ["--dataset", "vm14k", "--strategy", "zeroshot", "--quantization", "none"]
+        )
+        out_clear = run_pilot.apply_model_config_overrides(out_set, args_clear)
+        self.assertIsNone(out_clear[0].quantization)
+
+        # Invalid non-positive values raise ValueError
+        for bad_flag in (["--batch_size", "0"], ["--max_tokens", "-5"]):
+            args_err = run_pilot.parse_args(["--dataset", "vm14k", "--strategy", "zeroshot", *bad_flag])
+            with self.assertRaises(ValueError):
+                run_pilot.apply_model_config_overrides(base, args_err)
 
 
 class _FakePhase1Retriever:

@@ -686,6 +686,26 @@ def build_rag_config_from_args(args):
     return None
 
 
+def apply_model_config_overrides(model_cfgs, args):
+    """Override batch_size, quantization, and max_tokens on loaded ModelConfig items."""
+    if getattr(args, "batch_size", None) is not None and args.batch_size <= 0:
+        raise ValueError(f"--batch_size must be > 0; got {args.batch_size}.")
+    if getattr(args, "max_tokens", None) is not None and args.max_tokens <= 0:
+        raise ValueError(f"--max_tokens must be > 0; got {args.max_tokens}.")
+
+    updates: dict[str, Any] = {}
+    if getattr(args, "batch_size", None) is not None:
+        updates["batch_size"] = args.batch_size
+    if getattr(args, "max_tokens", None) is not None:
+        updates["max_tokens"] = args.max_tokens
+    if getattr(args, "quantization", None) is not None:
+        updates["quantization"] = None if args.quantization == "none" else args.quantization
+
+    if not updates:
+        return model_cfgs
+    return [replace(cfg, **updates) for cfg in model_cfgs]
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", choices=["vm14k", "vimedaqa"], required=True)
@@ -703,6 +723,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                      help="Chỉ chạy 1 model theo 'name' trong models.yaml. "
                           "KHUYẾN NGHỊ dùng trên Colab/Kaggle: chạy từng model "
                           "một lần runtime, tránh load nhiều model 7B cùng lúc gây OOM.")
+    ap.add_argument("--batch_size", type=int, default=None,
+                     help="Ghi đè batch_size trong models.yaml (vd: --batch_size 2).")
+    ap.add_argument("--quantization", choices=["none", "4bit", "8bit"], default=None,
+                     help="Ghi đè quantization trong models.yaml ('none' = không quantize / null).")
+    ap.add_argument("--max_tokens", type=int, default=None,
+                     help="Ghi đè max_tokens trong models.yaml (vd: --max_tokens 32).")
     ap.add_argument("--kb_dir", default="data/kb")
     ap.add_argument("--index_dir", default="data/kb/index")
     ap.add_argument("--bm25_dir", default=None)
@@ -749,6 +775,7 @@ def main():
         if not model_cfgs:
             raise ValueError(f"Không tìm thấy model '{args.model_name}' trong "
                               f"{args.models_config}")
+    model_cfgs = apply_model_config_overrides(model_cfgs, args)
 
     if args.dataset == "vm14k":
         items = load_vm14k(args.vm14k_path)
