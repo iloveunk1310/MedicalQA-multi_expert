@@ -30,15 +30,16 @@ models:
     batch_size: 8
     note: "Model tối ưu riêng cho Đông Nam Á (có tiếng Việt) — so sánh với Qwen tổng quát, chạy local"
     
-  - name: qwen3-8b
+  - name: qwen3.5
     backend: local_hf
-    model_id: Qwen/Qwen3-8B   # repo HF chính thức, không gated — không cần HF_TOKEN
+    model_id: Qwen/Qwen3.5-9B   # repo HF chính thức, không gated — không cần HF_TOKEN
     max_tokens: 1024
     temperature: 0.0
     device: auto
     quantization: null     # bỏ (null) nếu Colab Pro cấp A100/L4 VRAM lớn, muốn giữ bf16 đầy đủ
-    batch_size: 8           # tăng 8-16 nếu VRAM dư dả
+    batch_size: 2           # tăng 8-16 nếu VRAM dư dả
     note: "bản gốc CAMEC"
+    enable_thinking: False
     
   - name: llama
     backend: local_hf
