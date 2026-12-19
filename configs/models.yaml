@@ -39,7 +39,7 @@ models:
     quantization: null     # bỏ (null) nếu Colab Pro cấp A100/L4 VRAM lớn, muốn giữ bf16 đầy đủ
     batch_size: 2           # tăng 8-16 nếu VRAM dư dả
     note: "bản gốc CAMEC"
-    enable_thinking: False
+
     
   - name: llama
     backend: local_hf
