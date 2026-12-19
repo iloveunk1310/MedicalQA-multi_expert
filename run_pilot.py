@@ -700,6 +700,8 @@ def apply_model_config_overrides(model_cfgs, args):
         updates["max_tokens"] = args.max_tokens
     if getattr(args, "quantization", None) is not None:
         updates["quantization"] = None if args.quantization == "none" else args.quantization
+    if getattr(args, "enable_thinking", None) is not None:
+        updates["enable_thinking"] = args.enable_thinking
 
     if not updates:
         return model_cfgs
@@ -729,6 +731,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                      help="Ghi đè quantization trong models.yaml ('none' = không quantize / null).")
     ap.add_argument("--max_tokens", type=int, default=None,
                      help="Ghi đè max_tokens trong models.yaml (vd: --max_tokens 32).")
+    ap.add_argument("--enable_thinking", action=argparse.BooleanOptionalAction, default=None,
+                     help="Ghi đè enable_thinking trong models.yaml (vd: --no-enable_thinking cho Qwen3.5).")
     ap.add_argument("--kb_dir", default="data/kb")
     ap.add_argument("--index_dir", default="data/kb/index")
     ap.add_argument("--bm25_dir", default=None)

@@ -41,6 +41,7 @@ class ModelConfig:
     quantization: str | None = None   # None | "4bit" | "8bit" — quan trọng trên Colab/Kaggle
     hf_token_env: str | None = "HF_TOKEN"   # cho model gated (vd: Vistral cần accept license)
     batch_size: int = 1            # >1 để chạy batch trên GPU, tăng tốc đáng kể trên Colab
+    enable_thinking: bool | None = None   # None = mặc định template; False = tắt thinking (vd: Qwen3.5)
 
 
 class LLMClient:
@@ -103,12 +104,17 @@ class LLMClient:
     @retry(stop=stop_after_attempt(4), wait=wait_exponential(multiplier=2, min=2, max=30))
     def _call_openai_compatible(self, prompt: str) -> dict:
         t0 = time.time()
-        resp = self.client.chat.completions.create(
+        create_kwargs = dict(
             model=self.cfg.model_id,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=self.cfg.max_tokens,
             temperature=self.cfg.temperature,
         )
+        if self.cfg.enable_thinking is not None:
+            create_kwargs["extra_body"] = {
+                "chat_template_kwargs": {"enable_thinking": self.cfg.enable_thinking}
+            }
+        resp = self.client.chat.completions.create(**create_kwargs)
         latency = time.time() - t0
         usage = resp.usage
         return {
@@ -128,10 +134,13 @@ class LLMClient:
         kết quả kém hơn nhiều so với lúc gọi qua API (API tự lo phần này)."""
         import torch
         t0 = time.time()
+        template_kwargs = {"tokenize": False, "add_generation_prompt": True}
+        if self.cfg.enable_thinking is not None:
+            template_kwargs["enable_thinking"] = self.cfg.enable_thinking
         chat_prompts = [
             self.tokenizer.apply_chat_template(
                 [{"role": "user", "content": p}],
-                tokenize=False, add_generation_prompt=True,
+                **template_kwargs,
             )
             for p in prompts
         ]

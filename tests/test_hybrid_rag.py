@@ -13,7 +13,7 @@ import pandas as pd
 import torch
 
 from evaluate import evaluate_mcq, evaluate_router_oracle, run_cutoff_sweep
-from model_wrappers import ModelConfig
+from model_wrappers import LLMClient, ModelConfig, load_model_configs
 from prompts import format_mcq_prompt
 from rag.bm25 import BM25Index, bm25_tokenize_doc, bm25_tokenize_query
 from rag.build_bm25 import build_bm25_index
@@ -629,6 +629,73 @@ class TestRunPilotHybridCLI(unittest.TestCase):
             args_err = run_pilot.parse_args(["--dataset", "vm14k", "--strategy", "zeroshot", *bad_flag])
             with self.assertRaises(ValueError):
                 run_pilot.apply_model_config_overrides(base, args_err)
+
+        # --no-enable_thinking / --enable_thinking overrides
+        args_no_think = run_pilot.parse_args(
+            ["--dataset", "vm14k", "--strategy", "zeroshot", "--no-enable_thinking"]
+        )
+        out_no_think = run_pilot.apply_model_config_overrides(base, args_no_think)
+        self.assertIs(out_no_think[0].enable_thinking, False)
+
+        args_think = run_pilot.parse_args(
+            ["--dataset", "vm14k", "--strategy", "zeroshot", "--enable_thinking"]
+        )
+        out_think = run_pilot.apply_model_config_overrides(out_no_think, args_think)
+        self.assertIs(out_think[0].enable_thinking, True)
+
+    def test_models_yaml_and_local_hf_enable_thinking_forwarding(self) -> None:
+        cfgs = {c.name: c for c in load_model_configs("configs/models.yaml")}
+        self.assertIn("qwen3.5-9b", cfgs)
+        self.assertIs(cfgs["qwen3.5-9b"].enable_thinking, False)
+        self.assertIsNone(cfgs["qwen2.5-7b-instruct"].enable_thinking)
+
+        class _FakeBatch(dict):
+            def to(self, device):
+                return self
+
+        class _FakeTemplateTokenizer:
+            def __init__(self) -> None:
+                self.pad_token_id = 0
+                self.calls: list[dict] = []
+
+            def apply_chat_template(self, messages, **kwargs):
+                self.calls.append(dict(kwargs))
+                return "chat_prompt"
+
+            def __call__(self, texts, return_tensors="pt", padding=True, truncation=True):
+                return _FakeBatch(
+                    input_ids=torch.tensor([[1, 2]], dtype=torch.long),
+                    attention_mask=torch.tensor([[1, 1]], dtype=torch.long),
+                )
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "Đáp án: A"
+
+        class _FakeGenModel:
+            device = "cpu"
+
+            def generate(self, **kwargs):
+                return torch.tensor([[1, 2, 3]], dtype=torch.long)
+
+        # enable_thinking=False -> forwarded to apply_chat_template
+        client_false = LLMClient.__new__(LLMClient)
+        client_false.cfg = ModelConfig(
+            name="q35", backend="local_hf", model_id="Qwen/Qwen3.5-9B", enable_thinking=False
+        )
+        client_false.tokenizer = _FakeTemplateTokenizer()
+        client_false.model = _FakeGenModel()
+        client_false._call_local_hf_batch(["hello"])
+        self.assertIs(client_false.tokenizer.calls[0].get("enable_thinking"), False)
+
+        # enable_thinking=None -> kwarg omitted
+        client_none = LLMClient.__new__(LLMClient)
+        client_none.cfg = ModelConfig(
+            name="q25", backend="local_hf", model_id="Qwen/Qwen2.5-7B-Instruct", enable_thinking=None
+        )
+        client_none.tokenizer = _FakeTemplateTokenizer()
+        client_none.model = _FakeGenModel()
+        client_none._call_local_hf_batch(["hello"])
+        self.assertNotIn("enable_thinking", client_none.tokenizer.calls[0])
 
 
 class _FakePhase1Retriever:

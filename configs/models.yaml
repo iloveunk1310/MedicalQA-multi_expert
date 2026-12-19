@@ -60,6 +60,17 @@ models:
     quantization: null     # bỏ (null) nếu Colab Pro cấp A100/L4 VRAM lớn, muốn giữ bf16 đầy đủ
     batch_size: 8           # tăng 8-16 nếu VRAM dư dả
     note: "Bản nặng của qwen 2.5"
+
+  - name: qwen3.5-9b
+    backend: local_hf
+    model_id: Qwen/Qwen3.5-9B
+    max_tokens: 1024
+    temperature: 0.0
+    device: auto
+    quantization: null
+    batch_size: 2
+    enable_thinking: false
+    note: "Chạy ở Instruct (Non-Thinking) Mode"
     
   - name: genma
     backend: local_hf
