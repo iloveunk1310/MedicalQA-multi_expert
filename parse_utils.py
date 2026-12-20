@@ -15,8 +15,8 @@ Các tầng (tier), ưu tiên từ trên xuống; mỗi tầng lấy khớp CU�
   "marker" : "FINAL ANSWER: B" / "ĐÁP ÁN CUỐI CÙNG: B" / "... là B"
   "loose"  : "Đáp án: B" / "Đáp án đúng là B" / "Answer: B"  (bắt buộc có ':' hoặc 'là',
              nên "Đáp án A sai vì..." KHÔNG khớp)
-  "bare"   : toàn bộ output chỉ là một chữ cái ("B", "(B)", "B."), hoặc output ngắn
-             bắt đầu bằng "B. ..." / "B) ..."
+  "bare"   : toàn bộ output chỉ là một chữ cái ("B", "(B)", "B."), chỉ nhãn đáp án
+             thiếu dấu ':' ("Đáp án B", "Answer B"), hoặc output ngắn bắt đầu bằng "B. ..." / "B) ..."
 """
 import re
 import unicodedata
@@ -60,6 +60,10 @@ _LOOSE = re.compile(
     re.IGNORECASE,
 )
 _BARE_WHOLE = re.compile(rf"^\s*{_WRAP}{_LETTER}{_WRAP}[\.\):]?\s*$")
+_BARE_LABEL_WHOLE = re.compile(
+    rf"^\s*[\*#]*\s*(?:đáp\s*án(?:\s*đúng)?|answer)\s+{_WRAP}{_LETTER}[\*\)\]\}}\"'`_\.:]*\s*$",
+    re.IGNORECASE,
+)
 _BARE_START = re.compile(rf"^\s*{_WRAP}{_LETTER}\s*[\.\)]\s+\S")
 
 
@@ -87,6 +91,9 @@ def parse_mcq_answer(raw_text, valid_letters=None, marker=None):
 
     stripped = text.strip()
     m = _BARE_WHOLE.match(stripped)
+    if m and (valid is None or m.group(1).upper() in valid):
+        return m.group(1).upper(), "bare"
+    m = _BARE_LABEL_WHOLE.match(stripped)
     if m and (valid is None or m.group(1).upper() in valid):
         return m.group(1).upper(), "bare"
     if len(stripped) <= 300:
