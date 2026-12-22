@@ -18,6 +18,15 @@ from dataclasses import dataclass
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 
+def _resolve_compute_dtype():
+    """Chọn bfloat16 nếu GPU hỗ trợ phần cứng, ngược lại fallback float16 (an toàn cho Turing T1000/T4)."""
+    import torch
+
+    if torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+        return torch.bfloat16
+    return torch.float16
+
+
 def _clear_cuda_cache() -> None:
     gc.collect()
     try:
@@ -61,6 +70,7 @@ class LLMClient:
 
             hf_token = os.environ.get(cfg.hf_token_env, None) if cfg.hf_token_env else None
 
+            compute_dtype = _resolve_compute_dtype()
             quant_kwargs = {}
             if cfg.quantization in ("4bit", "8bit"):
                 # Bắt buộc trên Colab free/T4 16GB cho model 7B; khuyến nghị dùng
@@ -69,7 +79,7 @@ class LLMClient:
                 if cfg.quantization == "4bit":
                     quant_kwargs["quantization_config"] = BitsAndBytesConfig(
                         load_in_4bit=True,
-                        bnb_4bit_compute_dtype=torch.bfloat16,
+                        bnb_4bit_compute_dtype=compute_dtype,
                         bnb_4bit_quant_type="nf4",
                         bnb_4bit_use_double_quant=True,
                     )
@@ -85,7 +95,7 @@ class LLMClient:
 
             self.model = AutoModelForCausalLM.from_pretrained(
                 cfg.model_id,
-                torch_dtype=torch.bfloat16,
+                torch_dtype=compute_dtype,
                 device_map=cfg.device,
                 token=hf_token,
                 **quant_kwargs,

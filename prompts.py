@@ -34,7 +34,7 @@ Quy tắc trả lời (bắt buộc):
 - Định dạng bắt buộc: "Đáp án: <chữ cái>"
 """
 
-MCQ_COT = """Bạn là bác sĩ chuyên khoa đang làm bài thi y khoa. Hãy suy luận NGẮN GỌN rồi chọn đúng một đáp án.
+MCQ_COT = """Bạn là bác sĩ chuyên khoa. Hãy suy luận NGẮN GỌN rồi chọn đúng một đáp án.
  
 Câu hỏi: {question}
  
@@ -46,10 +46,10 @@ Cách làm bài:
 2. Nêu kiến thức y khoa then chốt liên quan (định nghĩa, cơ chế, tiêu chuẩn chẩn đoán, phác đồ, liều dùng...) và áp dụng vào dữ kiện trong câu hỏi.
 3. Đối chiếu với các lựa chọn; chỉ nhắc đến một lựa chọn khi cần loại trừ nó.
 Kết luận bằng chữ cái tương ứng với đáp án đúng (A, B, C, D...).
-Phần suy luận không quá khoảng 150 từ.
+Phần suy luận không quá khoảng 300 từ.
 
 Quy tắc đầu ra (bắt buộc):
-- Dòng cuối cùng phải đúng định dạng: FINAL ANSWER: <chữ cái>
+- Dòng cuối cùng phải đúng định dạng: Đáp án: <chữ cái>
 - Không in đậm, không viết thêm gì sau dòng đó.
 - Luôn chọn đúng một đáp án, kể cả khi không chắc chắn.
 """

@@ -305,7 +305,7 @@ class TestPrompts(unittest.TestCase):
         self.assertEqual(extract_option_pairs({"A": "1", "B": "2"}), [("A", "1"), ("B", "2")])
 
         p_cot = format_mcq_prompt("Câu hỏi?", ["Một", "Hai"], strategy="cot")
-        self.assertIn("FINAL ANSWER:", p_cot)
+        self.assertIn("Đáp án:", p_cot)
 
 
 class _MockRetriever:

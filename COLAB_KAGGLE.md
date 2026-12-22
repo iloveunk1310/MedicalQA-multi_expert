@@ -124,3 +124,31 @@
        --vm14k_path test/data-processed-shuffled0.jsonl \
        --sample_per_level 2000 --model_name gemma3-12b
    ```
+
+## Chạy Web Multi-Agent (CAMEC) + Cloudflare Tunnel trên Google Colab (T4 15 GB)
+
+```bash
+# 1. Cài thêm các gói Web/Async nhẹ
+!pip install -q -r requirements-web.txt
+
+# 2. (Tùy chọn) Tải cloudflared để mở link HTTPS công khai
+!wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared
+!chmod +x /usr/local/bin/cloudflared
+
+# 3. Thiết lập biến môi trường (profile colab_t4 bật GPU cho cả Encoder + Reranker)
+import os
+os.environ["MAS_PROFILE"] = "colab_t4"
+os.environ["MAS_ROUTER_MODE"] = "api"   # Đổi thành "local" nếu đã chạy llama-server ở cổng 8081
+os.environ["MAS_API_BASE_URL"] = "https://api.openai.com/v1"
+os.environ["OPENAI_API_KEY"] = "sk-..."
+os.environ["MAS_EXPERT_MODEL"] = "gpt-4o-mini"
+os.environ["MAS_JUDGE_MODEL"] = "gpt-4o"
+
+# 4. (Tùy chọn) Nếu muốn chạy Quyet-1.0-Medium GGUF local trên Colab GPU:
+# !huggingface-cli download mradermacher/Quyet-1.0-Medium-GGUF Quyet-1.0-Medium.Q4_K_M.gguf --local-dir /content/models/quyet
+# !./llama-server -m /content/models/quyet/Quyet-1.0-Medium.Q4_K_M.gguf --host 127.0.0.1 --port 8081 --ctx-size 2048 --n-gpu-layers -1 &
+
+# 5. Khởi chạy FastAPI ở background + mở Cloudflare Quick Tunnel
+!nohup uvicorn app.main:app --host 0.0.0.0 --port 8000 > /tmp/mas_web.log 2>&1 &
+!sleep 5 && cloudflared tunnel --url http://127.0.0.1:8000
+```

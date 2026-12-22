@@ -1,0 +1,210 @@
+# Cấu hình ứng dụng Web Multi-Agent (CAMEC) — tách biệt hoàn toàn khỏi configs/models.yaml.
+# Chọn profile qua biến môi trường: MAS_PROFILE=local_4gb | colab_t4
+# Đổi chế độ Router qua biến môi trường: MAS_ROUTER_MODE=local | api
+
+default_profile: local_4gb
+
+profiles:
+  local_4gb:
+    max_concurrency: 1
+    retrieval:
+      kb_dir: "data/kb"
+      index_dir: "data/kb/index"
+      bm25_dir: "data/kb/index/bm25"
+      retrieval_mode: "hybrid"
+      encoder_model: "demdecuong/vihealthbert-base-word"
+      encoder_device: "cpu"          # 0 MB VRAM trên máy Quadro T1000 4 GB
+      pooling: "mean"
+      max_length: 256
+      search_k: 50
+      top_k: 3
+      context_unit: "parent"
+      rrf_k: 60
+      w_dense: 1.0
+      w_bm25: 1.0
+      rerank: true
+      reranker_model: "BAAI/bge-reranker-v2-m3"
+      rerank_device: "cuda"          # ~1.15 GB VRAM fp16
+      rerank_pool: 10                # Rút gọn để tối ưu độ trễ trên Quadro T1000
+      rerank_max_length: 512
+      score_threshold: 0.5           # Ngưỡng Abstain chống nhiễu (tăng từ 0.35 lên 0.5)
+
+    router:
+      default_mode: "local"          # local | api (ghi đè bởi env MAS_ROUTER_MODE hoặc UI)
+      choice_temperature: 1.3313     # Nhiệt độ hiệu chuẩn gốc từ chinhnc/Quyet-1.0-Medium
+      timeout_sec: 15.0
+      local:
+        backend: "openai_compatible"
+        model_id: "Quyet-1.0-Medium.Q4_K_M.gguf"
+        model_path: "D:/models/quyet/Quyet-1.0-Medium.Q4_K_M.gguf"
+        base_url: "http://127.0.0.1:8081/v1"
+        api_key_env: "QUYET_SERVER_API_KEY"
+        max_tokens: 1
+        temperature: 0.0
+        enable_thinking: false
+      api:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_ROUTER_API_BASE_URL"
+        fallback_base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "MAS_ROUTER_API_KEY"
+        fallback_api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_ROUTER_API_MODEL"
+        max_tokens: 4
+        temperature: 0.0
+        enable_thinking: false
+
+    experts:
+      zeroshot:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_EXPERT_MODEL"
+        max_tokens: 1024
+        temperature: 0.1
+        timeout_sec: 45.0
+      cot:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_EXPERT_MODEL"
+        max_tokens: 2048
+        temperature: 0.2
+        timeout_sec: 60.0
+      rag:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_EXPERT_MODEL"
+        max_tokens: 2048
+        temperature: 0.1
+        timeout_sec: 60.0
+
+    judge:
+      backend: "openai_compatible"
+      model_id: "gpt-4o"
+      base_url_env: "MAS_JUDGE_API_BASE_URL"
+      fallback_base_url_env: "MAS_API_BASE_URL"
+      api_key_env: "MAS_JUDGE_API_KEY"
+      fallback_api_key_env: "OPENAI_API_KEY"
+      model_env: "MAS_JUDGE_MODEL"
+      max_tokens: 4096
+      temperature: 0.0
+      timeout_sec: 60.0
+      pass_threshold: 7.5
+      early_stop_threshold: 8.5
+      default_max_rounds: 1
+      max_allowed_rounds: 2
+
+    storage:
+      sqlite_path: "results/web_traces/traces.db"
+      jsonl_path: "results/web_traces/traces.jsonl"
+
+    samples:
+      vm14k_path: "test/data-processed-shuffled0.jsonl"
+      max_vm14k_samples: 40
+
+  colab_t4:
+    max_concurrency: 2
+    retrieval:
+      kb_dir: "data/kb"
+      index_dir: "data/kb/index"
+      bm25_dir: "data/kb/index/bm25"
+      retrieval_mode: "hybrid"
+      encoder_model: "demdecuong/vihealthbert-base-word"
+      encoder_device: "cuda"
+      pooling: "mean"
+      max_length: 256
+      search_k: 50
+      top_k: 3
+      context_unit: "parent"
+      rrf_k: 60
+      w_dense: 1.0
+      w_bm25: 1.0
+      rerank: true
+      reranker_model: "BAAI/bge-reranker-v2-m3"
+      rerank_device: "cuda"
+      rerank_pool: 20
+      rerank_max_length: 512
+      score_threshold: 0.5
+
+    router:
+      default_mode: "api"
+      choice_temperature: 1.3313
+      timeout_sec: 20.0
+      local:
+        backend: "openai_compatible"
+        model_id: "Quyet-1.0-Medium.Q4_K_M.gguf"
+        model_path: "/content/models/quyet/Quyet-1.0-Medium.Q4_K_M.gguf"
+        base_url: "http://127.0.0.1:8081/v1"
+        api_key_env: "QUYET_SERVER_API_KEY"
+        max_tokens: 1
+        temperature: 0.0
+        enable_thinking: false
+      api:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_ROUTER_API_BASE_URL"
+        fallback_base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "MAS_ROUTER_API_KEY"
+        fallback_api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_ROUTER_API_MODEL"
+        max_tokens: 4
+        temperature: 0.0
+        enable_thinking: false
+
+    experts:
+      zeroshot:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_EXPERT_MODEL"
+        max_tokens: 1024
+        temperature: 0.1
+        timeout_sec: 45.0
+      cot:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_EXPERT_MODEL"
+        max_tokens: 2048
+        temperature: 0.2
+        timeout_sec: 60.0
+      rag:
+        backend: "openai_compatible"
+        model_id: "gpt-4o-mini"
+        base_url_env: "MAS_API_BASE_URL"
+        api_key_env: "OPENAI_API_KEY"
+        model_env: "MAS_EXPERT_MODEL"
+        max_tokens: 2048
+        temperature: 0.1
+        timeout_sec: 60.0
+
+    judge:
+      backend: "openai_compatible"
+      model_id: "gpt-4o"
+      base_url_env: "MAS_JUDGE_API_BASE_URL"
+      fallback_base_url_env: "MAS_API_BASE_URL"
+      api_key_env: "MAS_JUDGE_API_KEY"
+      fallback_api_key_env: "OPENAI_API_KEY"
+      model_env: "MAS_JUDGE_MODEL"
+      max_tokens: 4096
+      temperature: 0.0
+      timeout_sec: 60.0
+      pass_threshold: 7.5
+      early_stop_threshold: 8.5
+      default_max_rounds: 1
+      max_allowed_rounds: 2
+
+    storage:
+      sqlite_path: "results/web_traces/traces.db"
+      jsonl_path: "results/web_traces/traces.jsonl"
+
+    samples:
+      vm14k_path: "test/data-processed-shuffled0.jsonl"
+      max_vm14k_samples: 40
