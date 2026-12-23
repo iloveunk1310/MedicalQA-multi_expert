@@ -11,6 +11,7 @@ Hỗ trợ 2 backend:
 Mỗi lần gọi trả về dict: {text, latency_sec, prompt_tokens, completion_tokens}
 để evaluate.py tổng hợp chi phí/latency.
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 import gc
 import time
@@ -51,6 +52,9 @@ class ModelConfig:
     hf_token_env: str | None = "HF_TOKEN"   # cho model gated (vd: Vistral cần accept license)
     batch_size: int = 1            # >1 để chạy batch trên GPU, tăng tốc đáng kể trên Colab
     enable_thinking: bool | None = None   # None = mặc định template; False = tắt thinking (vd: Qwen3.5)
+    gpu_memory_utilization: float = 0.90
+    max_model_len: int | None = 4096
+    vllm_dtype: str = "bfloat16"
 
 
 class LLMClient:
@@ -101,6 +105,20 @@ class LLMClient:
                 **quant_kwargs,
             )
             self.model.eval()
+        elif cfg.backend == "vllm":
+            from transformers import AutoTokenizer
+            from vllm import LLM
+
+            hf_token = os.environ.get(cfg.hf_token_env, None) if cfg.hf_token_env else None
+            self.tokenizer = AutoTokenizer.from_pretrained(cfg.model_id, token=hf_token)
+            vllm_kwargs = {
+                "model": cfg.model_id,
+                "dtype": cfg.vllm_dtype,
+                "gpu_memory_utilization": cfg.gpu_memory_utilization,
+            }
+            if cfg.max_model_len is not None:
+                vllm_kwargs["max_model_len"] = cfg.max_model_len
+            self.llm = LLM(**vllm_kwargs)
         else:
             raise ValueError(f"Backend không hỗ trợ: {cfg.backend}")
 
@@ -108,7 +126,17 @@ class LLMClient:
         """Giải phóng VRAM — gọi giữa các model khi chạy nhiều model local
         tuần tự trong CÙNG một phiên Colab/Kaggle, tránh OOM ở model sau."""
         if self.cfg.backend == "local_hf":
-            del self.model
+            if hasattr(self, "model"):
+                del self.model
+            _clear_cuda_cache()
+        elif self.cfg.backend == "vllm":
+            try:
+                from vllm.distributed.parallel_state import destroy_model_parallel
+                destroy_model_parallel()
+            except Exception:
+                pass
+            if hasattr(self, "llm"):
+                del self.llm
             _clear_cuda_cache()
 
     @retry(stop=stop_after_attempt(4), wait=wait_exponential(multiplier=2, min=2, max=30))
@@ -191,16 +219,63 @@ class LLMClient:
             if oom_or_err:
                 _clear_cuda_cache()
 
+    def _call_vllm(self, prompt: str) -> dict:
+        return self._call_vllm_batch([prompt])[0]
+
+    def _call_vllm_batch(self, prompts: list[str]) -> list[dict]:
+        """Batch generate bằng vLLM offline continuous batching."""
+        from vllm import SamplingParams
+
+        template_kwargs = {"tokenize": False, "add_generation_prompt": True}
+        if self.cfg.enable_thinking is not None:
+            template_kwargs["enable_thinking"] = self.cfg.enable_thinking
+        chat_prompts = [
+            self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": p}],
+                **template_kwargs,
+            )
+            for p in prompts
+        ]
+        sampling_params = SamplingParams(
+            temperature=self.cfg.temperature,
+            max_tokens=self.cfg.max_tokens,
+        )
+        t0 = time.time()
+        outputs = self.llm.generate(chat_prompts, sampling_params)
+        latency = time.time() - t0
+        per_item_latency = latency / max(1, len(prompts))
+        results = []
+        for out in outputs:
+            first = out.outputs[0] if getattr(out, "outputs", None) else None
+            text = first.text if first is not None else ""
+            prompt_token_ids = getattr(out, "prompt_token_ids", None)
+            completion_token_ids = getattr(first, "token_ids", None) if first is not None else None
+            results.append({
+                "text": text,
+                "latency_sec": per_item_latency,
+                "prompt_tokens": len(prompt_token_ids) if prompt_token_ids is not None else None,
+                "completion_tokens": len(completion_token_ids) if completion_token_ids is not None else None,
+            })
+        return results
+
     def generate(self, prompt: str) -> dict:
         if self.cfg.backend == "openai_compatible":
             return self._call_openai_compatible(prompt)
+        if self.cfg.backend == "vllm":
+            return self._call_vllm(prompt)
         return self._call_local_hf(prompt)
 
     def generate_batch(self, prompts: list[str]) -> list[dict]:
-        """Dùng cho local_hf khi batch_size > 1. Với openai_compatible, vẫn
-        gọi tuần tự (API không có khái niệm batch phía client)."""
+        """Dùng batch inference cho vllm/local_hf và ThreadPoolExecutor cho openai_compatible khi batch_size > 1."""
+        if not prompts:
+            return []
+        if self.cfg.backend == "vllm":
+            return self._call_vllm_batch(prompts)
         if self.cfg.backend == "local_hf" and self.cfg.batch_size > 1:
             return self._call_local_hf_batch(prompts)
+        if self.cfg.backend == "openai_compatible" and self.cfg.batch_size > 1 and len(prompts) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.cfg.batch_size, len(prompts))) as ex:
+                return list(ex.map(self._call_openai_compatible, prompts))
         return [self.generate(p) for p in prompts]
 
 

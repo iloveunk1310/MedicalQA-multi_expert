@@ -1069,5 +1069,219 @@ class TestCutoffSweep(unittest.TestCase):
             self.assertFalse((out_null / "cutoff_selection.json").exists())
 
 
+class TestPilotFullTestAndBackends(unittest.TestCase):
+    def test_sample_per_level_zero_and_negative_preserves_full_order(self) -> None:
+        items = [
+            {"id": "1", "difficulty_level": "Medium"},
+            {"id": "2", "difficulty_level": "Easy"},
+            {"id": "3", "difficulty_level": "Medium"},
+            {"id": "4", "difficulty_level": "Challenging"},
+            {"id": "5", "difficulty_level": "Hard"},
+            {"id": "6", "difficulty_level": "Medium"},
+        ]
+        self.assertEqual([x["id"] for x in run_pilot.select_vm14k_items(items, 0)], ["1", "2", "3", "4", "5", "6"])
+        self.assertEqual([x["id"] for x in run_pilot.select_vm14k_items(items, -3)], ["1", "2", "3", "4", "5", "6"])
+        strat = run_pilot.select_vm14k_items(items, 1, seed=42)
+        self.assertEqual(len(strat), 4)
+
+    def test_specialty_fallback_to_medical_topic(self) -> None:
+        items = [
+            {
+                "id": "q1",
+                "question": "Câu 1?",
+                "options": ["A1", "B1"],
+                "answer": "A",
+                "difficulty_level": "Medium",
+                "medical_topic": ["Gastroenterology", "Oncology"],
+            },
+            {
+                "id": "q2",
+                "question": "Câu 2?",
+                "options": ["A2", "B2"],
+                "answer": "B",
+                "difficulty_level": "Easy",
+                "specialty": "Nội khoa",
+                "medical_topic": ["Cardiology"],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            out_zs = tmp / "vm14k_zeroshot_m1.jsonl"
+            run_pilot.run_vm14k(items, "m1", _FakeHybridLLMClient(batch_size=2), "zeroshot", out_zs)
+            recs_zs = [json.loads(ln) for ln in out_zs.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(recs_zs[0]["specialty"], ["Gastroenterology", "Oncology"])
+            self.assertEqual(recs_zs[1]["specialty"], "Nội khoa")
+
+            kb_dir = tmp / "kb"
+            kb_dir.mkdir()
+            (kb_dir / "kb_parents.jsonl").write_text(
+                json.dumps({"parent_id": "p1", "text_for_llm": "T1"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            cache_path = tmp / "shared.retrieval.jsonl"
+            cfg = RAGConfig(
+                kb_dir=str(kb_dir),
+                index_dir=str(tmp / "idx"),
+                retrieval_mode="hybrid",
+                rerank=True,
+                search_k=50,
+                query_mode="question_options",
+            )
+            fake_ret = _FakePhase1Retriever(
+                {"Câu 1?": [("p1", 0.5, 0.8)], "Câu 2?": [("p1", 0.4, 0.7)]}
+            )
+            run_pilot.prepare_retrieval_cache(items, cache_path, cfg, retriever=fake_ret)
+            out_hyb = tmp / "vm14k_hybrid_rag-nocut_m1.jsonl"
+            run_pilot.run_vm14k_hybrid(
+                items, "m1", _FakeHybridLLMClient(batch_size=2), out_hyb, cache_path, cfg, run_tag="nocut"
+            )
+            recs_hyb = [json.loads(ln) for ln in out_hyb.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(recs_hyb[0]["specialty"], ["Gastroenterology", "Oncology"])
+            self.assertEqual(recs_hyb[1]["specialty"], "Nội khoa")
+
+    def test_retrieval_cache_records_retrieval_latency_sec(self) -> None:
+        items = TestRunPilotHybridPhases()._sample_items()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cache_path = tmp / "vm14k_hybrid_rag_m1.retrieval.jsonl"
+            cfg = RAGConfig(
+                kb_dir=str(tmp / "kb"),
+                index_dir=str(tmp / "idx"),
+                retrieval_mode="hybrid",
+                rerank=True,
+                search_k=50,
+                query_mode="question_options",
+            )
+            fake_ret = _FakePhase1Retriever(
+                {"Câu hỏi 1": [("p1", 0.03, 0.8)], "Câu hỏi 2": [("p2", 0.025, 0.2)]}
+            )
+            run_pilot.prepare_retrieval_cache(items, cache_path, cfg, retriever=fake_ret)
+            lines = [json.loads(ln) for ln in cache_path.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(lines[0]["_meta"])
+            for entry in lines[1:]:
+                self.assertIn("retrieval_latency_sec", entry)
+                self.assertIsInstance(entry["retrieval_latency_sec"], float)
+                self.assertGreaterEqual(entry["retrieval_latency_sec"], 0.0)
+
+    def test_backend_cli_override_and_vllm_backend_mock(self) -> None:
+        import sys
+        import types
+        from unittest.mock import patch
+
+        args = run_pilot.parse_args(
+            ["--dataset", "vm14k", "--strategy", "cot", "--backend", "vllm", "--sample_per_level", "0"]
+        )
+        self.assertEqual(args.sample_per_level, 0)
+        self.assertEqual(args.backend, "vllm")
+        base = [ModelConfig(name="q", backend="local_hf", model_id="Qwen/Qwen3.5-9B")]
+        overridden = run_pilot.apply_model_config_overrides(base, args)
+        self.assertEqual(overridden[0].backend, "vllm")
+
+        recorded: dict = {}
+
+        class _FakeSamplingParams:
+            def __init__(self, temperature=0.0, max_tokens=1024):
+                recorded["sampling"] = {"temperature": temperature, "max_tokens": max_tokens}
+
+        class _FakeLLM:
+            def __init__(self, **kwargs):
+                recorded["llm_kwargs"] = kwargs
+
+            def generate(self, prompts, sampling_params):
+                recorded["prompts"] = list(prompts)
+                return [
+                    SimpleNamespace(
+                        prompt_token_ids=[1, 2, 3],
+                        outputs=[SimpleNamespace(text=f"Đáp án: {chr(65 + i)}", token_ids=[10, 11])],
+                    )
+                    for i, _ in enumerate(prompts)
+                ]
+
+        fake_vllm = types.ModuleType("vllm")
+        fake_vllm.LLM = _FakeLLM
+        fake_vllm.SamplingParams = _FakeSamplingParams
+        fake_dist = types.ModuleType("vllm.distributed")
+        fake_ps = types.ModuleType("vllm.distributed.parallel_state")
+        fake_ps.destroy_model_parallel = lambda: recorded.setdefault("destroyed", True)
+        fake_dist.parallel_state = fake_ps
+        fake_vllm.distributed = fake_dist
+
+        class _FakeTok:
+            def __init__(self):
+                self.template_calls = []
+
+            def apply_chat_template(self, messages, **kwargs):
+                self.template_calls.append(dict(kwargs))
+                return f"CHAT::{messages[0]['content']}"
+
+        fake_tok = _FakeTok()
+        cfg = ModelConfig(
+            name="q35",
+            backend="vllm",
+            model_id="Qwen/Qwen3.5-9B",
+            temperature=0.0,
+            max_tokens=64,
+            enable_thinking=False,
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "vllm": fake_vllm,
+                "vllm.distributed": fake_dist,
+                "vllm.distributed.parallel_state": fake_ps,
+            },
+        ), patch("transformers.AutoTokenizer.from_pretrained", return_value=fake_tok):
+            client = LLMClient(cfg)
+            results = client.generate_batch(["q1", "q2"])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(recorded["sampling"], {"temperature": 0.0, "max_tokens": 64})
+            self.assertEqual(recorded["llm_kwargs"]["dtype"], "bfloat16")
+            self.assertIs(fake_tok.template_calls[0].get("enable_thinking"), False)
+            self.assertEqual(results[0]["text"], "Đáp án: A")
+            self.assertEqual(results[1]["text"], "Đáp án: B")
+            self.assertEqual(results[0]["prompt_tokens"], 3)
+            self.assertEqual(results[0]["completion_tokens"], 2)
+            self.assertEqual(
+                set(results[0].keys()),
+                {"text", "latency_sec", "prompt_tokens", "completion_tokens"},
+            )
+            client.unload()
+            self.assertFalse(hasattr(client, "llm"))
+            self.assertTrue(recorded.get("destroyed"))
+
+    def test_openai_compatible_batch_uses_thread_pool_preserving_order(self) -> None:
+        import threading
+        import time
+
+        client = LLMClient.__new__(LLMClient)
+        client.cfg = ModelConfig(
+            name="api_m",
+            backend="openai_compatible",
+            model_id="gpt-test",
+            batch_size=3,
+        )
+        seen_threads: set[int] = set()
+        barrier = threading.Barrier(3, timeout=2.0)
+
+        def _fake_call(prompt: str) -> dict:
+            seen_threads.add(threading.get_ident())
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+            time.sleep(0.02 if prompt == "p0" else 0.0)
+            return {
+                "text": f"out:{prompt}",
+                "latency_sec": 0.05,
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+            }
+
+        client._call_openai_compatible = _fake_call
+        out = client.generate_batch(["p0", "p1", "p2"])
+        self.assertEqual([r["text"] for r in out], ["out:p0", "out:p1", "out:p2"])
+        self.assertGreater(len(seen_threads), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

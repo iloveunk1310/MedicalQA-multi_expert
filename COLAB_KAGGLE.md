@@ -152,3 +152,132 @@ os.environ["MAS_JUDGE_MODEL"] = "gpt-4o"
 !nohup uvicorn app.main:app --host 0.0.0.0 --port 8000 > /tmp/mas_web.log 2>&1 &
 !sleep 5 && cloudflared tunnel --url http://127.0.0.1:8000
 ```
+
+## Thực nghiệm đối sánh 5 hệ thống trên toàn tập Test VM14K (5.566 câu) — Google Colab L4 24GB
+
+Quy trình tách **4 pha tuần tự** để không bao giờ nạp chồng 2 mô hình lớn lên 24 GB VRAM, lưu thẳng kết quả vào Google Drive để resume an toàn khi ngắt phiên.
+
+### Chuẩn bị môi trường & Google Drive
+
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export OUT_DIR="/content/drive/MyDrive/camec_5way_results"
+mkdir -p "$OUT_DIR"
+```
+
+*(Trong Python cell trước đó: `from google.colab import drive; drive.mount('/content/drive')`.)*
+
+### Pha 1 — Chạy Router `chinhnc/Quyet-1.2-Small`
+
+```bash
+pip install -q "quyet[student]>=1.2.0"
+
+python scripts/run_router_quyet.py \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --results_dir "$OUT_DIR" \
+    --model_id chinhnc/Quyet-1.2-Small \
+    --batch_size 16
+```
+
+- Đầu ra: `$OUT_DIR/vm14k_router_quyet1.2-small.jsonl` (tự resume nếu chạy lại; tự bỏ qua dòng `[ERROR]`; giải phóng sạch VRAM khi kết thúc).
+
+### Pha 2 & 3 — Chạy 3 chiến lược cơ sở trên `Qwen/Qwen3.5-9B`
+
+Dùng `--sample_per_level 0` để giữ nguyên 100% 5.566 câu theo thứ tự gốc, `--no-enable_thinking` để chạy Non-Thinking mode ở `temperature=0.0`.
+
+#### Lựa chọn A — `local_hf` (mặc định ổn định trên L4 24GB)
+
+```bash
+# 1) 0-shot
+python run_pilot.py \
+    --dataset vm14k --strategy zeroshot \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend local_hf \
+    --batch_size 4 --max_tokens 32 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+
+# 2) Hybrid RAG + Rerank (không cutoff -> xuất kèm .retrieval.jsonl có retrieval_latency_sec)
+python run_pilot.py \
+    --dataset vm14k --strategy hybrid_rag \
+    --retrieval_mode hybrid --rerank --run_tag nocut \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend local_hf \
+    --batch_size 2 --max_tokens 32 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+
+# 3) CoT
+python run_pilot.py \
+    --dataset vm14k --strategy cot \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend local_hf \
+    --batch_size 4 --max_tokens 1024 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+```
+
+#### Lựa chọn B — Tăng tốc với `vllm` offline (tùy chọn)
+
+> Lưu ý: nếu `vllm` xung đột wheel PyTorch/CUDA trên phiên Colab hiện tại, chỉ cần quay về Lựa chọn A (`--backend local_hf`) mà không phải đổi dữ liệu hay cache.
+
+```bash
+pip install -q vllm
+
+# 1) 0-shot
+python run_pilot.py \
+    --dataset vm14k --strategy zeroshot \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend vllm \
+    --batch_size 64 --max_tokens 32 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+
+# 2) Hybrid RAG + Rerank (không cutoff)
+python run_pilot.py \
+    --dataset vm14k --strategy hybrid_rag \
+    --retrieval_mode hybrid --rerank --run_tag nocut \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend vllm \
+    --batch_size 64 --max_tokens 32 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+
+# 3) CoT
+python run_pilot.py \
+    --dataset vm14k --strategy cot \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend vllm \
+    --batch_size 64 --max_tokens 1024 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+```
+
+### Pha 4 — Hợp thành tất định 2 Pipeline & Xuất báo cáo đối sánh 5 hệ thống (chạy trên CPU)
+
+```bash
+python scripts/evaluate_5way.py \
+    --router_jsonl "$OUT_DIR/vm14k_router_quyet1.2-small.jsonl" \
+    --zeroshot_jsonl "$OUT_DIR/vm14k_zeroshot_qwen3.5-9b.jsonl" \
+    --cot_jsonl "$OUT_DIR/vm14k_cot_qwen3.5-9b.jsonl" \
+    --rag_jsonl "$OUT_DIR/vm14k_hybrid_rag-nocut_qwen3.5-9b.jsonl" \
+    --retrieval_cache "$OUT_DIR/vm14k_hybrid_rag-nocut_qwen3.5-9b.retrieval.jsonl" \
+    --manifest_json test/splits/split_manifest.json \
+    --rag_score_threshold 0.35 \
+    --output_dir "$OUT_DIR/eval_5way_t035"
+```
+
+- Có thể đổi `--rag_score_threshold` (ví dụ `0.25`, `0.35`, `0.50`) và `--output_dir` để tái hợp thành `P2` (`router_rag`) cùng toàn bộ 16 tệp CSV/JSONL/`report_5way.md` chỉ trong vài giây trên CPU mà không cần chạy lại GPU.

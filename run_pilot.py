@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 import gc
 import json
 from pathlib import Path
+import time
 from typing import Any, Callable
 from tqdm import tqdm
 
@@ -93,6 +94,28 @@ def _batched(seq, batch_size):
 
 def _get_valid_letters(options) -> list[str]:
     return [k for k, _ in extract_option_pairs(options)]
+
+
+def _resolve_specialty(item: dict[str, Any]) -> Any:
+    spec = item.get("specialty")
+    if spec is not None and spec != "" and spec != []:
+        return spec
+    return item.get("medical_topic")
+
+
+def select_vm14k_items(
+    items: list[dict[str, Any]],
+    sample_per_level: int,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    if sample_per_level <= 0:
+        return list(items)
+    return stratified_sample_by_difficulty(
+        items,
+        n_per_level=sample_per_level,
+        seed=seed,
+        difficulty_field="difficulty_level",
+    )
 
 
 def _build_rag_query(item: dict[str, Any], query_mode: str = "question") -> str:
@@ -238,7 +261,7 @@ def run_vm14k(
                 record = {
                     "id": item.get("id"),
                     "difficulty": item.get("difficulty_level", "UNKNOWN"),
-                    "specialty": item.get("specialty"),
+                    "specialty": _resolve_specialty(item),
                     "gold_answer": item.get("answer"),
                     "pred_answer": pred,
                     "parse_method": parse_method,
@@ -441,7 +464,9 @@ def prepare_retrieval_cache(
         with open(cache_path, "a", encoding="utf-8") as cf:
             for batch in tqdm(list(_batched(needed, bs)), desc=f"Phase1/retrieve({rag_cfg.retrieval_mode})"):
                 queries = [_build_rag_query(it, query_mode=rag_cfg.query_mode) for it in batch]
+                t0 = time.perf_counter()
                 ret_results = ret.retrieve_batch(queries, top_k=rag_cfg.top_k)
+                per_item_latency = round((time.perf_counter() - t0) / max(1, len(batch)), 6)
                 for it, rr in zip(batch, ret_results):
                     entry = {
                         "id": it.get("id"),
@@ -459,6 +484,7 @@ def prepare_retrieval_cache(
                         ],
                         "top_retrieval_score": rr.top_retrieval_score,
                         "top_rerank_score": rr.top_rerank_score,
+                        "retrieval_latency_sec": per_item_latency,
                     }
                     cf.write(json.dumps(entry, ensure_ascii=False) + "\n")
                     cf.flush()
@@ -608,7 +634,7 @@ def run_vm14k_hybrid(
                 record = {
                     "id": item.get("id"),
                     "difficulty": item.get("difficulty_level", "UNKNOWN"),
-                    "specialty": item.get("specialty"),
+                    "specialty": _resolve_specialty(item),
                     "gold_answer": item.get("answer"),
                     "pred_answer": pred,
                     "parse_method": parse_method,
@@ -694,6 +720,8 @@ def apply_model_config_overrides(model_cfgs, args):
         raise ValueError(f"--max_tokens must be > 0; got {args.max_tokens}.")
 
     updates: dict[str, Any] = {}
+    if getattr(args, "backend", None) is not None:
+        updates["backend"] = args.backend
     if getattr(args, "batch_size", None) is not None:
         updates["batch_size"] = args.batch_size
     if getattr(args, "max_tokens", None) is not None:
@@ -717,7 +745,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Đổi default thành tên repo trên HuggingFace
     ap.add_argument("--vimedaqa_path", default="tmnam20/ViMedAQA")
     ap.add_argument("--sample_per_level", type=int, default=100,
-                     help="Số câu lấy mỗi mức độ khó (chỉ áp dụng cho vm14k)")
+                     help="Số câu lấy mỗi mức độ khó (chỉ áp dụng cho vm14k; đặt <= 0 để giữ nguyên 100%% tập dữ liệu theo thứ tự gốc)")
     ap.add_argument("--sample", type=int, default=200,
                      help="Số câu lấy ngẫu nhiên (chỉ áp dụng cho vimedaqa)")
     ap.add_argument("--models_config", default="configs/models.yaml")
@@ -727,6 +755,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                           "một lần runtime, tránh load nhiều model 7B cùng lúc gây OOM.")
     ap.add_argument("--batch_size", type=int, default=None,
                      help="Ghi đè batch_size trong models.yaml (vd: --batch_size 2).")
+    ap.add_argument(
+        "--backend",
+        choices=["local_hf", "vllm", "openai_compatible"],
+        default=None,
+        help="Ghi đè backend trong models.yaml (vd: local_hf, vllm, openai_compatible).",
+    )
     ap.add_argument("--quantization", choices=["none", "4bit", "8bit"], default=None,
                      help="Ghi đè quantization trong models.yaml ('none' = không quantize / null).")
     ap.add_argument("--max_tokens", type=int, default=None,
@@ -783,11 +817,7 @@ def main():
 
     if args.dataset == "vm14k":
         items = load_vm14k(args.vm14k_path)
-        items = stratified_sample_by_difficulty(
-            items,
-            n_per_level=args.sample_per_level,
-            difficulty_field="difficulty_level",
-        )
+        items = select_vm14k_items(items, args.sample_per_level)
     else:
         items = load_vimedaqa(args.vimedaqa_path)
         items = random_sample(items, n=args.sample)
@@ -842,7 +872,7 @@ def main():
             )
             print(f"Đã lưu: {out_path}")
 
-            if cfg.backend == "local_hf":
+            if cfg.backend in ("local_hf", "vllm"):
                 client.unload()
         return
 
@@ -883,7 +913,7 @@ def main():
                 )
             print(f"Đã lưu: {out_path}")
 
-            if cfg.backend == "local_hf":
+            if cfg.backend in ("local_hf", "vllm"):
                 client.unload()
     finally:
         if retriever is not None:
