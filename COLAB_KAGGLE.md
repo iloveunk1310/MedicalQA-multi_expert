@@ -74,6 +74,52 @@
 - Chạy `evaluate.py` sau khi tải `results/` về máy cá nhân cũng được — không
   bắt buộc chạy trên Colab/Kaggle vì bước này không cần GPU.
 
+## Dựng Kho Tri Thức RAG 3 Nguồn (BYT + Dược thư QGVN + ViMedAQA train)
+
+Kho tri thức 3 nguồn hợp nhất Phác đồ/Quy trình BYT (`1.426` tài liệu), Dược thư Quốc gia Việt Nam 2018 (`700` tài liệu) và trường `context` (tuyệt đối không nạp `question`/`answer`) từ tập `train` của `tmnam20/ViMedAQA` (`1.935` bài viết / `17.485` đoạn sau lọc boilerplate & khử trùng lặp 2 tầng `word 3-gram Jaccard >= 0.92`).
+
+> **Lưu ý chống Data Leakage:** Kho KB tích hợp `ViMedAQA (train)` **chỉ** dùng để đánh giá trên **VM14K** (0% leakage) và vận hành **Web CAMEC**. **Không** dùng kho KB này để đánh giá RAG trên tập `test` của chính `ViMedAQA` vì bộ dữ liệu đó chia train/val/test ngẫu nhiên theo dòng QA (91,7% `context` và 100% `article_url` trùng với `train`).
+
+1. **Tiền xử lý nguồn `ViMedAQA (config="all", split="train")`** (sinh `data/vimedaqa_unified.jsonl` và `data/vimedaqa_prep_report.json`):
+   ```bash
+   # Trên Colab/Kaggle (đã có datasets/pyarrow/pandas):
+   python scripts/prepare_vimedaqa_kb.py \
+       --dataset-id tmnam20/ViMedAQA \
+       --config all \
+       --split train \
+       --parquet-filename all/train-00000-of-00001.parquet \
+       --output data/vimedaqa_unified.jsonl \
+       --report data/vimedaqa_prep_report.json \
+       --min-words 10 \
+       --near-dup-threshold 0.92
+
+   # Trên máy local thiếu pyarrow/datasets (dùng uv):
+   uv run --no-project --with pyarrow --with pandas --with huggingface_hub \
+       python scripts/prepare_vimedaqa_kb.py
+   ```
+   *(Có thể thêm `--dry-run` để kiểm tra thống kê mà không ghi tệp.)*
+
+2. **Chunking Parent-Child hợp nhất 3 nguồn** (mặc định tự nạp `data/vimedaqa_unified.jsonl` nếu tồn tại):
+   ```bash
+   python -m chunking.build_kb \
+       --guidelines data/clinical_guidelines_unified.jsonl \
+       --drugs data/drug_monographs_unified.jsonl \
+       --vimedaqa data/vimedaqa_unified.jsonl \
+       --out-dir data/kb \
+       --workers 4
+   ```
+
+   **Rollback / Ablation về KB gốc 2 nguồn (bỏ ViMedAQA):**
+   ```bash
+   python -m chunking.build_kb --no-vimedaqa --out-dir data/kb --workers 4
+   ```
+
+3. **Tái dựng chỉ mục Dense (FAISS) và Sparse (BM25)** (chạy lại cả hai sau mỗi lần đổi KB để đồng nhất 100% `child_ids.json`):
+   ```bash
+   python -m rag.build_index --kb-dir data/kb --index-dir data/kb/index
+   python -m rag.build_bm25 --kb-dir data/kb --index-dir data/kb/index
+   ```
+
 ## Chạy Ablation Hybrid RAG + Rerank + Cutoff (VM14K)
 
 1. **Dựng chỉ mục BM25** (chỉ 1 lần, cùng với dense index trong `data/kb/index`):

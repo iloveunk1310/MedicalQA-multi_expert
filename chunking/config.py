@@ -1,6 +1,7 @@
 """Configuration dataclass for Contextual Parent-Child KB chunking."""
 
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass
@@ -16,6 +17,7 @@ class ChunkConfig:
     tokenizer_name: str = "demdecuong/vihealthbert-base-word"
     guidelines_path: str = "data/clinical_guidelines_unified.jsonl"
     drugs_path: str = "data/drug_monographs_unified.jsonl"
+    vimedaqa_path: Optional[str] = None
     out_dir: str = "data/kb"
     max_heading_chars: int = 60
     workers: int = 1

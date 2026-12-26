@@ -186,6 +186,54 @@ class TestPrefix(unittest.TestCase):
             "Abacavir - Chỉ định: ",
         )
 
+    def test_vimedaqa_prefix_topic_labels_fallbacks_and_short_prefix(self) -> None:
+        expected = [
+            ("disease", "Bệnh lý"),
+            ("drug", "Thuốc"),
+            ("medicine", "Dược liệu"),
+            ("body-part", "Giải phẫu - Sinh lý"),
+        ]
+        for topic_key, topic_vn in expected:
+            doc = {
+                "doc_id": f"VMAQA_{topic_key}",
+                "doc_type": "vimedaqa_article",
+                "title": "Biviantac",
+                "section_titles": {"sec_01": "Chỉ định của thuốc Biviantac"},
+                "meta": {"topic": topic_key, "article_url": "https://youmed.vn/x/"},
+            }
+            pfx = build_contextual_prefix(doc, "sec_01")
+            self.assertEqual(
+                pfx,
+                f"[Nguồn: Cẩm nang Y khoa (ViMedAQA) | Nhóm: {topic_vn} | Chủ đề: Biviantac | Mục: Chỉ định của thuốc Biviantac]",
+            )
+
+        # Fallback when optional metadata fields are empty
+        sparse_doc = {
+            "doc_id": "VMAQA_SPARSE",
+            "doc_type": "vimedaqa_article",
+            "title": "",
+            "section_titles": {},
+            "meta": {"topic": ""},
+        }
+        sparse_pfx = build_contextual_prefix(sparse_doc, "sec_01")
+        self.assertEqual(
+            sparse_pfx,
+            "[Nguồn: Cẩm nang Y khoa (ViMedAQA) | Mục: sec_01]",
+        )
+        self.assertNotIn("None", sparse_pfx)
+        self.assertNotIn("Nhóm:", sparse_pfx)
+        self.assertNotIn("Chủ đề:", sparse_pfx)
+
+        # short_prefix deduplicates keyword when already present in title (case-insensitive)
+        self.assertEqual(
+            build_short_prefix("biviantac", "Chỉ định của thuốc Biviantac"),
+            "Chỉ định của thuốc Biviantac: ",
+        )
+        self.assertEqual(
+            build_short_prefix("Suy tim", "Điều trị không dùng thuốc"),
+            "Suy tim - Điều trị không dùng thuốc: ",
+        )
+
     def test_oversized_leaked_drug_class_is_cleaned_and_capped(self) -> None:
         leaked = "Vitamin nhóm B. Dạng dùng và hàm lư ợng " + "Viên nén 10 mg. " * 200
         self.assertEqual(clean_drug_class(leaked), "Vitamin nhóm B")
@@ -569,6 +617,150 @@ class TestBuildKBEndToEnd(unittest.TestCase):
                 self.assertIn(c["parent_id"], parent_ids)
                 self.assertTrue(c["text_for_dense_seg"])
                 self.assertFalse(has_broken_table_header(c["text"]))
+
+    def test_vimedaqa_3source_determinism_and_no_vimedaqa_compat(self) -> None:
+        from chunking.build_kb import main as build_kb_main
+
+        guidelines = [
+            {
+                "doc_id": "byt_cg_001",
+                "source_file": "cg_001.md",
+                "specialty": "Nội khoa",
+                "doc_type": "clinical_guideline",
+                "title": "VIÊM PHỔI",
+                "sections": {"overview": "Đại cương viêm phổi mắc phải cộng đồng ở người lớn."},
+            }
+        ]
+        drugs = [
+            {
+                "doc_id": "DTQGVN2018_DRUG_0001",
+                "doc_type": "drug_monograph",
+                "drug_name_vn": "Amoxicillin",
+                "inn_name": "Amoxicillin",
+                "drug_class": "Penicillin",
+                "sections": {"indication": "Điều trị nhiễm khuẩn đường hô hấp nhạy cảm."},
+            }
+        ]
+        vimedaqa = [
+            {
+                "doc_id": "VMAQA_DRUG_0001",
+                "doc_type": "vimedaqa_article",
+                "source": "Cẩm nang Y khoa (ViMedAQA)",
+                "specialty": "Thuốc",
+                "title": "Biviantac",
+                "sections": {
+                    "sec_01": "Thuốc Biviantac được chỉ định điều trị tăng tiết acid dạ dày, ợ nóng và đầy hơi.",
+                    "sec_02": "Bảo quản thuốc ở nhiệt độ dưới 30 độ C, tránh ẩm và ánh sáng trực tiếp.",
+                },
+                "section_titles": {
+                    "sec_01": "Chỉ định của thuốc Biviantac",
+                    "sec_02": "Cách bảo quản",
+                },
+                "meta": {
+                    "topic": "drug",
+                    "article_url": "https://youmed.vn/tin-tuc/thuoc-biviantac/",
+                    "author": "DS Trần Vân Thy",
+                },
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            g_path = tmp / "g.jsonl"
+            d_path = tmp / "d.jsonl"
+            v_path = tmp / "v.jsonl"
+            g_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in guidelines) + "\n", encoding="utf-8")
+            d_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in drugs) + "\n", encoding="utf-8")
+            v_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in vimedaqa) + "\n", encoding="utf-8")
+
+            out_a = tmp / "out_a"
+            out_b = tmp / "out_b"
+            cfg_a = ChunkConfig(
+                guidelines_path=str(g_path),
+                drugs_path=str(d_path),
+                vimedaqa_path=str(v_path),
+                out_dir=str(out_a),
+                child_length_mode="words",
+            )
+            cfg_b = ChunkConfig(
+                guidelines_path=str(g_path),
+                drugs_path=str(d_path),
+                vimedaqa_path=str(v_path),
+                out_dir=str(out_b),
+                child_length_mode="words",
+            )
+            rep_a = build_kb(cfg_a)
+            rep_b = build_kb(cfg_b)
+
+            self.assertEqual(
+                (out_a / "kb_parents.jsonl").read_bytes(),
+                (out_b / "kb_parents.jsonl").read_bytes(),
+            )
+            self.assertEqual(
+                (out_a / "kb_children.jsonl").read_bytes(),
+                (out_b / "kb_children.jsonl").read_bytes(),
+            )
+            self.assertEqual(
+                rep_a["docs_by_source"],
+                {"clinical_guidelines": 1, "drug_monographs": 1, "vimedaqa": 1},
+            )
+            self.assertEqual(rep_a["parents_over_512"], 0)
+            self.assertEqual(rep_a["children_over_limit"], 0)
+            self.assertEqual(rep_a["orphan_children"], 0)
+            self.assertEqual(rep_a["childless_parents"], 0)
+            self.assertEqual(rep_a["valid_parent_id_ratio"], 1.0)
+            self.assertEqual(rep_a["total_children"], rep_b["total_children"])
+
+            parents = [
+                json.loads(ln)
+                for ln in (out_a / "kb_parents.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            children = [
+                json.loads(ln)
+                for ln in (out_a / "kb_children.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            v_p1 = next(p for p in parents if p["parent_id"] == "VMAQA_DRUG_0001__sec_01__p01")
+            v_c1 = next(c for c in children if c["parent_id"] == "VMAQA_DRUG_0001__sec_01__p01")
+            v_c2 = next(c for c in children if c["parent_id"] == "VMAQA_DRUG_0001__sec_02__p01")
+            self.assertEqual(v_p1["source"], "Cẩm nang Y khoa (ViMedAQA)")
+            self.assertEqual(v_p1["section_name"], "Chỉ định của thuốc Biviantac")
+            self.assertEqual(v_p1["meta"]["topic"], "drug")
+            self.assertEqual(v_p1["contextual_prefix"], "[Nguồn: Cẩm nang Y khoa (ViMedAQA) | Nhóm: Thuốc | Chủ đề: Biviantac | Mục: Chỉ định của thuốc Biviantac]")
+            self.assertEqual(v_c1["short_prefix"], "Chỉ định của thuốc Biviantac: ")
+            self.assertEqual(v_c2["short_prefix"], "Biviantac - Cách bảo quản: ")
+
+            # Default ChunkConfig (vimedaqa_path=None) and CLI --no-vimedaqa exclude ViMedAQA
+            out_legacy = tmp / "out_legacy"
+            rep_legacy = build_kb(
+                ChunkConfig(
+                    guidelines_path=str(g_path),
+                    drugs_path=str(d_path),
+                    out_dir=str(out_legacy),
+                    child_length_mode="words",
+                )
+            )
+            self.assertNotIn("vimedaqa", rep_legacy["docs_by_source"])
+            self.assertEqual(rep_legacy["docs_total"], 2)
+
+            out_cli_no = tmp / "out_cli_no"
+            build_kb_main(
+                [
+                    "--guidelines",
+                    str(g_path),
+                    "--drugs",
+                    str(d_path),
+                    "--vimedaqa",
+                    str(v_path),
+                    "--no-vimedaqa",
+                    "--out-dir",
+                    str(out_cli_no),
+                    "--child-length",
+                    "words",
+                ]
+            )
+            rep_cli_no = json.loads((out_cli_no / "chunk_report.json").read_text(encoding="utf-8"))
+            self.assertNotIn("vimedaqa", rep_cli_no["docs_by_source"])
+            self.assertEqual(rep_cli_no["docs_total"], 2)
 
 
 if __name__ == "__main__":

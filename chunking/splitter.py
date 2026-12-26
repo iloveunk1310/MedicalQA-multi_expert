@@ -415,7 +415,7 @@ def split_section_to_parents(
         return [
             {
                 "section_name": get_section_name(
-                    doc_type, section_key, first_heading, config.max_heading_chars
+                    doc_type, section_key, first_heading, config.max_heading_chars, doc=doc
                 ),
                 "contextual_prefix": first_prefix,
                 "text": cleaned,
@@ -481,7 +481,7 @@ def split_section_to_parents(
             parents.append(
                 {
                     "section_name": get_section_name(
-                        doc_type, section_key, heading, config.max_heading_chars
+                        doc_type, section_key, heading, config.max_heading_chars, doc=doc
                     ),
                     "contextual_prefix": prefix,
                     "text": ptext,
@@ -505,7 +505,7 @@ def split_section_to_parents(
                 parents.append(
                     {
                         "section_name": get_section_name(
-                            doc_type, section_key, heading, config.max_heading_chars
+                            doc_type, section_key, heading, config.max_heading_chars, doc=doc
                         ),
                         "contextual_prefix": prefix,
                         "text": sp,

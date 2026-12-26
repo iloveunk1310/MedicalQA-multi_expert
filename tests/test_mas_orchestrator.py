@@ -536,6 +536,49 @@ class TestMASOrchestrator(unittest.TestCase):
         self.assertTrue(trace.rounds[1].cot_report.frozen)
         self.assertEqual(trace.rounds[1].cot_report.usage.total_tokens, 0)
 
+    def test_vimedaqa_evidence_source_label_mapping(self) -> None:
+        from app.agents.rag_expert import _chunks_to_evidence
+
+        chunks = [
+            RetrievedChunk(
+                context_id="VMAQA_DISEASE_0001__sec_01__p01",
+                parent_id="VMAQA_DISEASE_0001__sec_01__p01",
+                child_ids=["VMAQA_DISEASE_0001__sec_01__p01__c01"],
+                score=0.81,
+                rerank_score=0.91,
+                text="Viêm dạ dày cấp tính.",
+                meta={"doc_id": "VMAQA_DISEASE_0001", "doc_type": "vimedaqa_article", "entity_name": "Viêm dạ dày"},
+            ),
+            RetrievedChunk(
+                context_id="DTQGVN2018_DRUG_0001__indication__p01",
+                parent_id="DTQGVN2018_DRUG_0001__indication__p01",
+                child_ids=["DTQGVN2018_DRUG_0001__indication__p01__c01"],
+                score=0.75,
+                rerank_score=0.85,
+                text="Chỉ định dùng thuốc.",
+                meta={"doc_id": "DTQGVN2018_DRUG_0001", "doc_type": "drug_monograph", "entity_name": "Abacavir"},
+            ),
+            RetrievedChunk(
+                context_id="byt_cg_001__overview__p01",
+                parent_id="byt_cg_001__overview__p01",
+                child_ids=["byt_cg_001__overview__p01__c01"],
+                score=0.70,
+                rerank_score=0.80,
+                text="Đại cương bệnh học.",
+                meta={"doc_id": "byt_cg_001", "doc_type": "clinical_guideline", "entity_name": "Viêm phổi"},
+            ),
+        ]
+        ev = _chunks_to_evidence(chunks)
+        self.assertEqual(ev[0].source, "Cẩm nang Y khoa (ViMedAQA)")
+        self.assertEqual(ev[1].source, "Dược thư Quốc gia Việt Nam")
+        self.assertEqual(ev[2].source, "Phác đồ / Quy trình Bộ Y tế")
+
+        rag_agent = RAGExpertAgent(_SeqMockLLM([]), _FakeRetriever([chunks[0]]), default_score_threshold=0.5)
+        _, live_ev, abstained, top_rr, _ = asyncio.run(rag_agent.retrieve_evidence("Viêm dạ dày cấp là gì?"))
+        self.assertFalse(abstained)
+        self.assertAlmostEqual(top_rr, 0.91)
+        self.assertEqual(live_ev[0].source, "Cẩm nang Y khoa (ViMedAQA)")
+
 
 if __name__ == "__main__":
     unittest.main()

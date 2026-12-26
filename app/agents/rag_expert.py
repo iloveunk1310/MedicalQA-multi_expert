@@ -48,6 +48,8 @@ def _chunks_to_evidence(chunks: list[Any], excerpt_chars: int = 380) -> list[Ret
             source_label = "Dược thư Quốc gia Việt Nam"
         elif doc_type in ("clinical_guideline", "technical_procedure", "surgical_procedure"):
             source_label = "Phác đồ / Quy trình Bộ Y tế"
+        elif doc_type == "vimedaqa_article":
+            source_label = "Cẩm nang Y khoa (ViMedAQA)"
         else:
             source_label = meta.get("source") or doc_type or "Kho tri thức y khoa"
 

@@ -23,6 +23,7 @@ from .tokenize_vi import ViHealthBertCounter
 
 _WORKER_CONFIG: Optional[ChunkConfig] = None
 _WORKER_COUNTER: Optional[ViHealthBertCounter] = None
+DEFAULT_VIMEDAQA_PATH = "data/vimedaqa_unified.jsonl"
 
 
 def has_broken_table_header(text: str) -> bool:
@@ -51,6 +52,13 @@ def _build_doc_meta(doc: dict[str, Any]) -> dict[str, Any]:
             "drug_class": doc.get("drug_class"),
             "group_monograph": doc.get("group_monograph"),
             "source_page": doc.get("source_page"),
+        }
+    if doc.get("doc_type") == "vimedaqa_article":
+        raw_meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+        return {
+            "topic": raw_meta.get("topic") or doc.get("topic"),
+            "article_url": raw_meta.get("article_url") or doc.get("article_url"),
+            "author": raw_meta.get("author") or doc.get("author"),
         }
     return {
         "source_file": doc.get("source_file"),
@@ -212,31 +220,33 @@ def build_kb(
 
     guidelines = _load_jsonl(config.guidelines_path)
     drugs = _load_jsonl(config.drugs_path)
+    vimedaqa = _load_jsonl(config.vimedaqa_path) if config.vimedaqa_path else []
 
     if limit is not None:
         if limit < 0:
             raise ValueError("limit must be >= 0")
-        if guidelines and drugs:
-            g_lim = min(len(guidelines), (limit + 1) // 2)
-            d_lim = min(len(drugs), limit - g_lim)
-            if g_lim + d_lim < limit:
-                extra = limit - (g_lim + d_lim)
-                if g_lim < len(guidelines):
-                    add_g = min(extra, len(guidelines) - g_lim)
-                    g_lim += add_g
-                    extra -= add_g
-                if extra > 0 and d_lim < len(drugs):
-                    d_lim += min(extra, len(drugs) - d_lim)
-            guidelines = guidelines[:g_lim]
-            drugs = drugs[:d_lim]
-        elif guidelines:
-            guidelines = guidelines[:limit]
-        elif drugs:
-            drugs = drugs[:limit]
+        sources = [guidelines, drugs, vimedaqa]
+        caps = [len(s) for s in sources]
+        takes = [0, 0, 0]
+        remaining = limit
+        while remaining > 0:
+            progressed = False
+            for i in range(len(sources)):
+                if remaining > 0 and takes[i] < caps[i]:
+                    takes[i] += 1
+                    remaining -= 1
+                    progressed = True
+            if not progressed:
+                break
+        guidelines = guidelines[: takes[0]]
+        drugs = drugs[: takes[1]]
+        vimedaqa = vimedaqa[: takes[2]]
 
-    tagged_docs: list[tuple[str, dict[str, Any]]] = [
-        ("clinical_guidelines", doc) for doc in guidelines
-    ] + [("drug_monographs", doc) for doc in drugs]
+    tagged_docs: list[tuple[str, dict[str, Any]]] = (
+        [("clinical_guidelines", doc) for doc in guidelines]
+        + [("drug_monographs", doc) for doc in drugs]
+        + [("vimedaqa", doc) for doc in vimedaqa]
+    )
 
     # Fail fast in subword mode if tokenizer cannot be loaded before spawning workers
     if config.child_length_mode == "subword" and counter is None:
@@ -377,6 +387,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--guidelines", default=ChunkConfig.guidelines_path)
     parser.add_argument("--drugs", default=ChunkConfig.drugs_path)
+    parser.add_argument(
+        "--vimedaqa",
+        default=None,
+        help=(
+            "Optional ViMedAQA unified JSONL path. Defaults to "
+            f"{DEFAULT_VIMEDAQA_PATH!r} when present and --no-vimedaqa is not set."
+        ),
+    )
+    parser.add_argument(
+        "--no-vimedaqa",
+        action="store_true",
+        help="Exclude ViMedAQA source (build legacy 2-source KB for ablation/rollback).",
+    )
     parser.add_argument("--out-dir", default=ChunkConfig.out_dir)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--workers", type=int, default=1)
@@ -390,9 +413,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
+    if args.no_vimedaqa:
+        vimedaqa_path: Optional[str] = None
+    elif args.vimedaqa is not None:
+        vimedaqa_path = args.vimedaqa
+    elif Path(DEFAULT_VIMEDAQA_PATH).exists():
+        vimedaqa_path = DEFAULT_VIMEDAQA_PATH
+    else:
+        vimedaqa_path = None
+
     config = ChunkConfig(
         guidelines_path=args.guidelines,
         drugs_path=args.drugs,
+        vimedaqa_path=vimedaqa_path,
         out_dir=args.out_dir,
         workers=args.workers,
         child_length_mode=args.child_length,

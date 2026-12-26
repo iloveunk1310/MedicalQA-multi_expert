@@ -38,6 +38,13 @@ PROCEDURE_SECTION_NAMES: dict[str, str] = {
     "monitoring_complications": "Theo dõi và xử trí tai biến",
 }
 
+VIMEDAQA_TOPIC_LABELS: dict[str, str] = {
+    "disease": "Bệnh lý",
+    "drug": "Thuốc",
+    "medicine": "Dược liệu",
+    "body-part": "Giải phẫu - Sinh lý",
+}
+
 _HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
 _HEADING_ORDINAL_RE = re.compile(
     r"^(?:(?:phần|mục|chương)\s+)?(?:[IVXLCDM]{1,6}|\d+(?:\.\d+)*|[A-Za-z])[\.\)\-:]\s*",
@@ -90,8 +97,30 @@ def truncate_heading(heading: str, max_chars: int = 60) -> str:
     return f"{cut}..."
 
 
-def get_base_section_name(doc_type: str, section_key: str) -> str:
+def get_vimedaqa_topic_label(doc: Mapping[str, Any]) -> str:
+    """Resolve Vietnamese display label for a ViMedAQA article topic."""
+    meta = doc.get("meta") if isinstance(doc.get("meta"), Mapping) else {}
+    raw_topic = _clean_text(meta.get("topic") or doc.get("topic"))
+    if raw_topic:
+        return VIMEDAQA_TOPIC_LABELS.get(raw_topic.lower(), raw_topic)
+    return _clean_text(doc.get("specialty"))
+
+
+def get_base_section_name(
+    doc_type: str,
+    section_key: str,
+    doc: Optional[Mapping[str, Any]] = None,
+    max_heading_chars: int = 60,
+) -> str:
     """Map section_key to its Vietnamese display name for the given doc_type."""
+    if doc_type == "vimedaqa_article":
+        if doc is not None:
+            section_titles = doc.get("section_titles")
+            if isinstance(section_titles, Mapping):
+                raw_title = _clean_text(section_titles.get(section_key))
+                if raw_title:
+                    return truncate_heading(raw_title, max_chars=max_heading_chars)
+        return section_key
     if doc_type == "drug_monograph":
         return DRUG_SECTION_NAMES.get(section_key, section_key)
     if doc_type == "clinical_guideline":
@@ -110,9 +139,15 @@ def get_section_name(
     section_key: str,
     heading: Optional[str] = None,
     max_heading_chars: int = 60,
+    doc: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Return section display name, optionally suffixed with active Markdown heading."""
-    base = get_base_section_name(doc_type, section_key)
+    base = get_base_section_name(
+        doc_type,
+        section_key,
+        doc=doc,
+        max_heading_chars=max_heading_chars,
+    )
     base_norm = base.strip().lower()
     if heading:
         raw_heading = _HEADING_PREFIX_RE.sub("", normalize_unicode(heading)).strip()
@@ -151,6 +186,8 @@ def extract_source(doc: Mapping[str, Any]) -> str:
         return "Hướng dẫn chẩn đoán và điều trị Bộ Y tế"
     if doc_type in ("surgical_procedure", "technical_procedure"):
         return "Quy trình kỹ thuật Bộ Y tế"
+    if doc_type == "vimedaqa_article":
+        return "Cẩm nang Y khoa (ViMedAQA)"
     return "Tài liệu y khoa Bộ Y tế"
 
 
@@ -166,9 +203,19 @@ def extract_specialty_list(doc: Mapping[str, Any]) -> list[str]:
             raw = doc.get("specialty_vm14k")
 
     if isinstance(raw, list):
-        return [_clean_text(x) for x in raw if _clean_text(x)]
-    cleaned = _clean_text(raw)
-    return [cleaned] if cleaned else []
+        items = [_clean_text(x) for x in raw if _clean_text(x)]
+        if items:
+            return items
+    else:
+        cleaned = _clean_text(raw)
+        if cleaned:
+            return [cleaned]
+
+    if doc.get("doc_type") == "vimedaqa_article":
+        topic_label = get_vimedaqa_topic_label(doc)
+        if topic_label:
+            return [topic_label]
+    return []
 
 
 def build_contextual_prefix(
@@ -184,7 +231,20 @@ def build_contextual_prefix(
         section_key=section_key,
         heading=heading,
         max_heading_chars=max_heading_chars,
+        doc=doc,
     )
+
+    if doc_type == "vimedaqa_article":
+        topic_vn = truncate_heading(get_vimedaqa_topic_label(doc), max_chars=60)
+        keyword = truncate_heading(extract_entity_name(doc), max_chars=160)
+        parts = ["Nguồn: Cẩm nang Y khoa (ViMedAQA)"]
+        if topic_vn:
+            parts.append(f"Nhóm: {topic_vn}")
+        if keyword:
+            parts.append(f"Chủ đề: {keyword}")
+        if section_name:
+            parts.append(f"Mục: {section_name}")
+        return "[" + " | ".join(parts) + "]"
 
     if doc_type == "drug_monograph":
         drug_name = _clean_text(doc.get("drug_name_vn"))
@@ -232,6 +292,8 @@ def build_short_prefix(entity_name: str, section_name: str) -> str:
     entity = _clean_text(entity_name)
     section = _clean_text(section_name)
     if entity and section:
+        if entity.lower() in section.lower():
+            return f"{section}: "
         return f"{entity} - {section}: "
     if entity:
         return f"{entity}: "
