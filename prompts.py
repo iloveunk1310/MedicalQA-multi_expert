@@ -34,6 +34,29 @@ Quy tắc trả lời (bắt buộc):
 - Định dạng bắt buộc: "Đáp án: <chữ cái>"
 """
 
+MCQ_RAG_REASONING = """Bạn là một bác sĩ chuyên khoa. Hãy vận dụng kiến thức y khoa chuyên môn kết hợp với các đoạn trích tham khảo bên dưới để suy luận NGẮN GỌN rồi chọn đúng một đáp án.
+
+Lưu ý: các đoạn trích CHỈ mang tính chất tham khảo và có thể chứa thông tin không liên quan hoặc không đầy đủ.
+
+Tài liệu tham khảo:
+{context}
+
+Câu hỏi: {question}
+
+Các lựa chọn:
+{options_block}
+
+Cách làm bài (ngắn gọn, tối đa khoảng 100 từ):
+1. Kiểm lọc bằng chứng: xác nhận 1 câu xem tài liệu có thông tin trực tiếp liên quan đến câu hỏi không; nếu không liên quan hoặc mâu thuẫn, tuyên bố bỏ qua tài liệu và dựa vào kiến thức y khoa nội tại.
+2. Xác định đề yêu cầu chọn đáp án ĐÚNG hay SAI / KHÔNG ĐÚNG / NGOẠI TRỪ (chú ý các từ phủ định).
+3. Đối chiếu ngắn gọn kiến thức then chốt để chốt đáp án; chỉ nhắc đến lựa chọn khác khi cần loại trừ nó.
+
+Quy tắc đầu ra (bắt buộc):
+- Dòng cuối cùng phải đúng định dạng: Đáp án: <chữ cái>
+- Không in đậm, không đặt dấu ngoặc quanh chữ cái, không viết thêm gì sau dòng đó.
+- Luôn chọn đúng một đáp án, tuyệt đối KHÔNG từ chối trả lời hay viết "không có trong tài liệu".
+"""
+
 MCQ_COT = """Bạn là bác sĩ chuyên khoa. Hãy suy luận NGẮN GỌN rồi chọn đúng một đáp án.
  
 Câu hỏi: {question}
@@ -87,9 +110,10 @@ def format_mcq_prompt(question: str, options, strategy: str, context: str = "") 
     pairs = extract_option_pairs(options)
     options_block = "\n".join(f"{k}. {v}" for k, v in pairs)
 
-    if strategy == "rag":
+    if strategy in ("rag", "rag_reasoning"):
         safe_context = context.strip() if context and context.strip() else "(Không có tài liệu liên quan)"
-        return MCQ_RAG_ZEROSHOT.format(
+        template = MCQ_RAG_REASONING if strategy == "rag_reasoning" else MCQ_RAG_ZEROSHOT
+        return template.format(
             context=safe_context,
             question=question,
             options_block=options_block,

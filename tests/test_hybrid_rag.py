@@ -14,7 +14,8 @@ import torch
 
 from evaluate import evaluate_mcq, evaluate_router_oracle, run_cutoff_sweep
 from model_wrappers import LLMClient, ModelConfig, load_model_configs
-from prompts import format_mcq_prompt
+from prompts import MCQ_RAG_REASONING, MCQ_RAG_ZEROSHOT, format_mcq_prompt
+from parse_utils import parse_mcq_answer
 from rag.bm25 import BM25Index, bm25_tokenize_doc, bm25_tokenize_query
 from rag.build_bm25 import build_bm25_index
 from rag.build_index import build_dense_index
@@ -913,6 +914,120 @@ class TestRunPilotHybridPhases(unittest.TestCase):
                 items, "m1", client3, out_cut, cache_path, cfg_cut, run_tag="cut05"
             )
             self.assertEqual(client3.prompts_seen, [])
+
+    def test_rag_reasoning_prompt_parsing_cli_and_cache_reuse(self) -> None:
+        # 1) CLI defaults and overrides
+        args_default = run_pilot.parse_args(["--dataset", "vm14k", "--strategy", "hybrid_rag"])
+        self.assertFalse(args_default.rag_reasoning)
+        args_on = run_pilot.parse_args(
+            ["--dataset", "vm14k", "--strategy", "hybrid_rag", "--rag_reasoning"]
+        )
+        self.assertTrue(args_on.rag_reasoning)
+        args_off = run_pilot.parse_args(
+            ["--dataset", "vm14k", "--strategy", "hybrid_rag", "--rag_reasoning", "--no-rag_reasoning"]
+        )
+        self.assertFalse(args_off.rag_reasoning)
+
+        # 2) format_mcq_prompt renders distinct templates and preserves empty context fallback
+        opts = ["Lựa chọn A", "Lựa chọn B", "Lựa chọn C", "Lựa chọn D"]
+        p_zs_rag = format_mcq_prompt("Câu hỏi?", opts, "rag", context="Đoạn trích")
+        p_reason = format_mcq_prompt("Câu hỏi?", opts, "rag_reasoning", context="Đoạn trích")
+        self.assertIn("Không giải thích", p_zs_rag)
+        self.assertIn("tối đa khoảng 100 từ", p_reason)
+        self.assertIn("Kiểm lọc bằng chứng", p_reason)
+        self.assertIn("Đoạn trích", p_reason)
+        self.assertEqual(p_zs_rag, MCQ_RAG_ZEROSHOT.format(
+            context="Đoạn trích",
+            question="Câu hỏi?",
+            options_block="A. Lựa chọn A\nB. Lựa chọn B\nC. Lựa chọn C\nD. Lựa chọn D",
+        ))
+        self.assertEqual(p_reason, MCQ_RAG_REASONING.format(
+            context="Đoạn trích",
+            question="Câu hỏi?",
+            options_block="A. Lựa chọn A\nB. Lựa chọn B\nC. Lựa chọn C\nD. Lựa chọn D",
+        ))
+        p_empty = format_mcq_prompt("Câu hỏi?", opts, "rag_reasoning", context="   ")
+        self.assertIn("(Không có tài liệu liên quan)", p_empty)
+
+        # 3) parse_mcq_answer extracts final letter cleanly despite mentioning rejected options
+        sample_output = (
+            "1. Tài liệu không trực tiếp đề cập đến cơ chế này nên bỏ qua tài liệu.\n"
+            "2. Đề yêu cầu chọn phát biểu KHÔNG ĐÚNG.\n"
+            "3. Đáp án A và B đều đúng. Đáp án C sai vì insulin giảm đường huyết.\n"
+            "Đáp án: C"
+        )
+        pred, method = parse_mcq_answer(sample_output, valid_letters=["A", "B", "C", "D"])
+        self.assertEqual(pred, "C")
+        self.assertEqual(method, "loose")
+
+        # 4) run_vm14k_hybrid reuses existing cache without rag_reasoning,
+        # uses MCQ_RAG_REASONING when passing cutoff, and exact zeroshot on fallback
+        items = self._sample_items()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            kb_dir = tmp / "kb"
+            kb_dir.mkdir()
+            (kb_dir / "kb_parents.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"parent_id": "p1", "text_for_llm": "Nội dung P1 rất liên quan"}, ensure_ascii=False),
+                        json.dumps({"parent_id": "p2", "text_for_llm": "Nội dung P2 ít liên quan"}, ensure_ascii=False),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cache_path = tmp / "shared.retrieval.jsonl"
+            cfg_no_cut = RAGConfig(
+                kb_dir=str(kb_dir),
+                index_dir=str(tmp / "idx"),
+                retrieval_mode="hybrid",
+                rerank=True,
+                search_k=50,
+                query_mode="question_options",
+                score_threshold=None,
+            )
+            fake_ret = _FakePhase1Retriever(
+                {
+                    "Câu hỏi 1": [("p1", 0.03, 0.8), ("p2", 0.02, 0.3)],
+                    "Câu hỏi 2": [("p2", 0.025, 0.2)],
+                }
+            )
+            run_pilot.prepare_retrieval_cache(items, cache_path, cfg_no_cut, retriever=fake_ret)
+            self.assertNotIn("rag_reasoning", run_pilot.build_retrieval_cache_config(cfg_no_cut))
+
+            cfg_cut = RAGConfig(
+                kb_dir=str(kb_dir),
+                index_dir=str(tmp / "idx"),
+                retrieval_mode="hybrid",
+                rerank=True,
+                search_k=50,
+                query_mode="question_options",
+                score_threshold=0.5,
+            )
+            out_reason = tmp / "vm14k_hybrid_rag-rag_reason_m1.jsonl"
+            client = _FakeHybridLLMClient(batch_size=2)
+            run_pilot.run_vm14k_hybrid(
+                items,
+                "m1",
+                client,
+                out_reason,
+                cache_path,
+                cfg_cut,
+                run_tag="rag_reason",
+                rag_reasoning=True,
+            )
+            recs = [json.loads(ln) for ln in out_reason.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0]["strategy"], "hybrid_rag")
+            self.assertTrue(recs[0]["rag_reasoning"])
+            self.assertTrue(recs[1]["rag_reasoning"])
+            self.assertFalse(recs[0]["rag_fallback"])
+            self.assertTrue(recs[1]["rag_fallback"])
+            self.assertIn("Kiểm lọc bằng chứng", client.prompts_seen[0])
+            self.assertIn("Nội dung P1 rất liên quan", client.prompts_seen[0])
+            expected_zs_prompt = format_mcq_prompt(items[1]["question"], items[1]["options"], "zeroshot")
+            self.assertEqual(client.prompts_seen[1], expected_zs_prompt)
 
 
 class TestEvaluateHybrid(unittest.TestCase):

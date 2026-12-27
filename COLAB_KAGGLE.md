@@ -327,3 +327,26 @@ python scripts/evaluate_5way.py \
 ```
 
 - Có thể đổi `--rag_score_threshold` (ví dụ `0.25`, `0.35`, `0.50`) và `--output_dir` để tái hợp thành `P2` (`router_rag`) cùng toàn bộ 16 tệp CSV/JSONL/`report_5way.md` chỉ trong vài giây trên CPU mà không cần chạy lại GPU.
+
+#### Thử nghiệm suy luận ngắn cho RAG (`--rag_reasoning`, tái sử dụng `.retrieval.jsonl` cũ)
+
+Không cần chạy lại bước Retrieve + Rerank — chỉ cần trỏ `--retrieval_cache` vào file `.retrieval.jsonl` sẵn có (chế độ `--rag_query_mode question`):
+
+```bash
+python run_pilot.py \
+    --dataset vm14k --strategy hybrid_rag \
+    --retrieval_mode hybrid --rerank \
+    --rag_query_mode question \
+    --rag_reasoning \
+    --run_tag rag_reason \
+    --retrieval_cache "$OUT_DIR/vm14k_hybrid_rag-nocut_qwen3.5-9b.retrieval.jsonl" \
+    --vm14k_path test/splits/shuffled0/val.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend vllm \
+    --batch_size 64 --max_tokens 320 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+```
+
+*(Đổi `--backend local_hf --batch_size 4` nếu không dùng `vllm`; có thể thêm `--rag_score_threshold 0.6` để cắt luôn chunk #2/#3 điểm thấp khỏi prompt.)*

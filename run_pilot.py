@@ -207,6 +207,7 @@ def run_vm14k(
     retriever=None,
     rag_top_k: int = 3,
     rag_query_mode: str = "question",
+    rag_reasoning: bool = False,
 ):
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -228,11 +229,12 @@ def run_vm14k(
             if strategy == "rag":
                 queries = [_build_rag_query(it, query_mode=rag_query_mode) for it in batch]
                 ret_results = retriever.retrieve_batch(queries, top_k=rag_top_k)
+                prompt_strategy = "rag_reasoning" if rag_reasoning else "rag"
                 prompts = [
                     format_mcq_prompt(
                         it["question"],
                         it["options"],
-                        strategy,
+                        prompt_strategy,
                         context=rr.format_context(),
                     )
                     for it, rr in zip(batch, ret_results)
@@ -568,6 +570,7 @@ def run_vm14k_hybrid(
     rag_cfg,
     run_tag: str | None = None,
     kb_dir: str | Path | None = None,
+    rag_reasoning: bool = False,
 ) -> None:
     """Phase 2: read cached retrieval, apply cutoff, fallback to zeroshot if empty, and generate."""
     from rag.retriever import apply_score_threshold
@@ -610,7 +613,7 @@ def run_vm14k_hybrid(
                     prompt = format_mcq_prompt(
                         it["question"],
                         it["options"],
-                        "rag",
+                        "rag_reasoning" if rag_reasoning else "rag",
                         context=filtered_rr.format_context(),
                     )
                 prompts.append(prompt)
@@ -653,6 +656,7 @@ def run_vm14k_hybrid(
                     "rerank_scores": [c.rerank_score for c in filtered_rr.chunks],
                     "score_threshold": rag_cfg.score_threshold,
                     "rag_fallback": rag_fallback,
+                    "rag_reasoning": bool(rag_reasoning),
                     "run_tag": run_tag,
                 }
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -791,6 +795,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--search_k", type=int, default=None,
                      help="Mặc định: 50 cho hybrid_rag, 30 cho rag.")
     ap.add_argument("--rag_score_threshold", type=float, default=None)
+    ap.add_argument(
+        "--rag_reasoning",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Dùng prompt MCQ_RAG_REASONING (suy luận ngắn gọn <= ~100 từ) cho RAG MCQ. "
+             "Khuyến nghị kèm --max_tokens 320 --no-enable_thinking; vẫn tái sử dụng được .retrieval.jsonl cũ.",
+    )
     ap.add_argument("--run_tag", default=None)
     ap.add_argument("--retrieval_cache", default=None)
     args = ap.parse_args(argv)
@@ -869,6 +880,7 @@ def main():
                 rag_cfg=rag_cfg,
                 run_tag=args.run_tag,
                 kb_dir=args.kb_dir,
+                rag_reasoning=args.rag_reasoning,
             )
             print(f"Đã lưu: {out_path}")
 
@@ -899,6 +911,7 @@ def main():
                     retriever=retriever,
                     rag_top_k=args.rag_top_k,
                     rag_query_mode=args.rag_query_mode,
+                    rag_reasoning=args.rag_reasoning,
                 )
             else:
                 run_vimedaqa(
