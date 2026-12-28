@@ -235,6 +235,69 @@ def _kb_group_label(val: Any) -> str:
     return "unknown_kb"
 
 
+def _compute_router_escalate_prob(r_rec: dict[str, Any]) -> Optional[float]:
+    """Compute escalation probability 1 - P(LOW) (fallback: P(MEDIUM) + P(HIGH))."""
+    probs = r_rec.get("probabilities")
+    if not isinstance(probs, dict):
+        return None
+    norm: dict[str, Any] = {str(k).strip().upper(): v for k, v in probs.items()}
+
+    low_raw = norm.get("LOW")
+    if low_raw is not None:
+        try:
+            low_f = float(low_raw)
+            if math.isfinite(low_f):
+                return max(0.0, min(1.0, 1.0 - low_f))
+        except (TypeError, ValueError):
+            pass
+
+    esc_vals: list[float] = []
+    for key in ("MEDIUM", "HIGH"):
+        raw_v = norm.get(key)
+        if raw_v is None:
+            continue
+        try:
+            f_v = float(raw_v)
+            if math.isfinite(f_v):
+                esc_vals.append(f_v)
+        except (TypeError, ValueError):
+            continue
+    if esc_vals:
+        return max(0.0, min(1.0, sum(esc_vals)))
+    return None
+
+
+def _resolve_effective_route(
+    raw_route: str,
+    r_rec: dict[str, Any],
+    router_escalate_threshold: Optional[float],
+    qid: Any,
+) -> tuple[str, bool, Optional[float]]:
+    """Resolve (effective_route, should_escalate, escalate_prob) using argmax or 1-P(LOW) >= T."""
+    esc_prob = _compute_router_escalate_prob(r_rec)
+    if router_escalate_threshold is None:
+        return raw_route, raw_route != "LOW", esc_prob
+
+    if esc_prob is None:
+        raise ValueError(
+            f"Thiếu probabilities['LOW'] cho id={qid!r} khi sử dụng --router_escalate_threshold."
+        )
+
+    should_escalate = esc_prob >= float(router_escalate_threshold)
+    if not should_escalate:
+        return "LOW", False, esc_prob
+
+    if raw_route in ("MEDIUM", "HIGH"):
+        return raw_route, True, esc_prob
+
+    probs = r_rec.get("probabilities")
+    norm = {str(k).strip().upper(): v for k, v in probs.items()} if isinstance(probs, dict) else {}
+    p_med = _num_or_zero(norm.get("MEDIUM"))
+    p_high = _num_or_zero(norm.get("HIGH"))
+    effective_route = "HIGH" if p_high > p_med else "MEDIUM"
+    return effective_route, True, esc_prob
+
+
 def compose_5way(
     router_map: dict[Any, dict[str, Any]],
     zs_map: dict[Any, dict[str, Any]],
@@ -242,6 +305,7 @@ def compose_5way(
     rag_map: dict[Any, dict[str, Any]],
     *,
     rag_score_threshold: float,
+    router_escalate_threshold: Optional[float] = None,
     retrieval_map: Optional[dict[Any, dict[str, Any]]] = None,
     manifest_map: Optional[dict[Any, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
@@ -252,6 +316,14 @@ def compose_5way(
     )
     if not common_ids:
         raise ValueError("Không có id giao nhau giữa 4 tệp đầu vào (router, zeroshot, cot, rag).")
+
+    r_thr: Optional[float] = None
+    if router_escalate_threshold is not None:
+        r_thr = float(router_escalate_threshold)
+        if not math.isfinite(r_thr) or r_thr < 0.0 or r_thr > 1.0:
+            raise ValueError(
+                f"--router_escalate_threshold phải nằm trong [0.0, 1.0]; nhận được {router_escalate_threshold!r}."
+            )
 
     ret_lookup = retrieval_map or {}
     man_lookup = manifest_map or {}
@@ -269,9 +341,14 @@ def compose_5way(
         ret_rec = ret_lookup.get(qid, {})
         man_rec = man_lookup.get(qid, {})
 
-        route = str(r_rec.get("route_label") or "").strip().upper()
-        if route not in ROUTE_LABELS:
-            raise ValueError(f"route_label không hợp lệ cho id={qid!r}: {route!r}")
+        raw_route = str(r_rec.get("route_label") or "").strip().upper()
+        if raw_route not in ROUTE_LABELS:
+            raise ValueError(f"route_label không hợp lệ cho id={qid!r}: {raw_route!r}")
+
+        effective_route, should_escalate, esc_prob = _resolve_effective_route(
+            raw_route, r_rec, r_thr, qid
+        )
+        esc_prob_rounded = round(esc_prob, 6) if esc_prob is not None else None
 
         gold = zs_rec.get("gold_answer")
         if gold is None:
@@ -304,7 +381,7 @@ def compose_5way(
         top_rerank_f = float(top_rerank) if top_rerank is not None else None
 
         # P1: router_cot
-        if route == "LOW":
+        if not should_escalate:
             p1_pred = zs_pred
             p1_source = "zeroshot"
             p1_fallback = False
@@ -327,7 +404,7 @@ def compose_5way(
             p1_lat = r_lat + cot_lat + zs_lat
 
         # P2: router_rag
-        if route == "LOW":
+        if not should_escalate:
             p2_pred = zs_pred
             p2_source = "zeroshot"
             p2_retrieval_called = False
@@ -374,7 +451,10 @@ def compose_5way(
             "specialty": specialty,
             "is_kb_covered": is_kb_covered,
             "kb_group": _kb_group_label(is_kb_covered),
-            "route_label": route,
+            "raw_route_label": raw_route,
+            "route_label": effective_route,
+            "route_escalate_prob": esc_prob_rounded,
+            "router_escalate_threshold": r_thr,
             "route_confidence": r_rec.get("confidence"),
             "gold_answer": gold,
             "top_rerank_score": top_rerank_f,
@@ -442,7 +522,10 @@ def compose_5way(
                 "pred_answer": p1_pred,
                 "correct": p1_correct,
                 "strategy": "router_cot",
-                "route_label": route,
+                "raw_route_label": raw_route,
+                "route_label": effective_route,
+                "route_escalate_prob": esc_prob_rounded,
+                "router_escalate_threshold": r_thr,
                 "route_confidence": r_rec.get("confidence"),
                 "selected_source": p1_source,
                 "fallback_triggered": p1_fallback,
@@ -464,7 +547,10 @@ def compose_5way(
                 "pred_answer": p2_pred,
                 "correct": p2_correct,
                 "strategy": "router_rag",
-                "route_label": route,
+                "raw_route_label": raw_route,
+                "route_label": effective_route,
+                "route_escalate_prob": esc_prob_rounded,
+                "router_escalate_threshold": r_thr,
                 "route_confidence": r_rec.get("confidence"),
                 "selected_source": p2_source,
                 "retrieval_called": p2_retrieval_called,
@@ -483,6 +569,7 @@ def compose_5way(
     return {
         "common_ids": common_ids,
         "rag_score_threshold": thr,
+        "router_escalate_threshold": r_thr,
         "rows": rows,
         "router_cot_records": router_cot_records,
         "router_rag_records": router_rag_records,
@@ -994,6 +1081,7 @@ def render_markdown_report(
     oracle_df: pd.DataFrame,
     n_union: Optional[int] = None,
     input_audit_df: Optional[pd.DataFrame] = None,
+    router_escalate_threshold: Optional[float] = None,
 ) -> str:
     header_lines = [
         "# Báo cáo đối sánh 5 hệ thống (0-shot / CoT / RAG / P1 / P2)",
@@ -1003,6 +1091,14 @@ def render_markdown_report(
     if n_union is not None:
         header_lines.append(
             f"- **Tổng số id hợp (Union)**: `{n_union}` (giảm `{n_union - n_common}` câu so với hợp)"
+        )
+    if router_escalate_threshold is not None:
+        header_lines.append(
+            f"- **Ngưỡng định tuyến chung Router (`--router_escalate_threshold`)**: `1 - P(LOW) >= {router_escalate_threshold}`"
+        )
+    else:
+        header_lines.append(
+            "- **Quy tắc định tuyến Router (`--router_escalate_threshold`)**: `argmax (MEDIUM/HIGH)`"
         )
     header_lines.extend(
         [
@@ -1077,6 +1173,7 @@ def run_5way_evaluation(
     rag_jsonl: Path,
     rag_score_threshold: float,
     output_dir: Path,
+    router_escalate_threshold: Optional[float] = None,
     retrieval_cache: Optional[Path] = None,
     manifest_json: Optional[Path] = None,
     bootstrap_samples: int = 1000,
@@ -1114,6 +1211,7 @@ def run_5way_evaluation(
         cot_map,
         rag_map,
         rag_score_threshold=rag_score_threshold,
+        router_escalate_threshold=router_escalate_threshold,
         retrieval_map=retrieval_map,
         manifest_map=manifest_map,
     )
@@ -1162,6 +1260,7 @@ def run_5way_evaluation(
         oracle_df=oracle_df,
         n_union=n_union,
         input_audit_df=input_audit_df,
+        router_escalate_threshold=composed["router_escalate_threshold"],
     )
     (out_dir / "report_5way.md").write_text(md, encoding="utf-8")
 
@@ -1207,6 +1306,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=0.35,
         help="Ngưỡng điểm top_rerank_score mức câu hỏi cho pipeline P2 (router_rag)",
     )
+    ap.add_argument(
+        "--router_escalate_threshold",
+        type=float,
+        default=None,
+        help=(
+            "Ngưỡng định tuyến chung áp dụng cho cả P1 và P2 theo xác suất 1 - P(LOW) >= T "
+            "(đặt None/bỏ trống để giữ quy tắc argmax MEDIUM/HIGH mặc định)."
+        ),
+    )
     ap.add_argument("--output_dir", default="results/eval_5way")
     ap.add_argument("--bootstrap_samples", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=42)
@@ -1221,6 +1329,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         cot_jsonl=Path(args.cot_jsonl),
         rag_jsonl=Path(args.rag_jsonl),
         rag_score_threshold=args.rag_score_threshold,
+        router_escalate_threshold=args.router_escalate_threshold,
         output_dir=Path(args.output_dir),
         retrieval_cache=Path(args.retrieval_cache) if args.retrieval_cache else None,
         manifest_json=Path(args.manifest_json) if args.manifest_json else None,

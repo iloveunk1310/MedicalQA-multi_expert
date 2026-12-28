@@ -325,17 +325,19 @@ python run_pilot.py \
 
 ```bash
 python scripts/evaluate_5way.py \
-    --router_jsonl "$OUT_DIR/vm14k_router_quyet1.2-small.jsonl" \
+    --router_jsonl "$OUT_DIR/vm14k_router_quyet1.0-medium.jsonl" \
     --zeroshot_jsonl "$OUT_DIR/vm14k_zeroshot_qwen3.5-9b.jsonl" \
     --cot_jsonl "$OUT_DIR/vm14k_cot_qwen3.5-9b.jsonl" \
     --rag_jsonl "$OUT_DIR/vm14k_hybrid_rag-nocut_qwen3.5-9b.jsonl" \
     --retrieval_cache "$OUT_DIR/vm14k_hybrid_rag-nocut_qwen3.5-9b.retrieval.jsonl" \
     --manifest_json test/splits/split_manifest.json \
-    --rag_score_threshold 0.35 \
-    --output_dir "$OUT_DIR/eval_5way_t035"
+    --router_escalate_threshold 0.35 \
+    --rag_score_threshold 0.6 \
+    --output_dir "$OUT_DIR/eval_5way_r035_t060"
 ```
 
-- Có thể đổi `--rag_score_threshold` (ví dụ `0.25`, `0.35`, `0.50`) và `--output_dir` để tái hợp thành `P2` (`router_rag`) cùng toàn bộ 16 tệp CSV/JSONL/`report_5way.md` chỉ trong vài giây trên CPU mà không cần chạy lại GPU.
+- `--router_escalate_threshold 0.35` là ngưỡng định tuyến chung đã hiệu chuẩn trên tập `val` cho `Quyet-1.0-Medium` (`1 - P(LOW) >= 0.35` áp dụng đồng bộ cho cả `P1` và `P2`; bỏ trống cờ này nếu muốn quay về quy tắc `argmax MEDIUM/HIGH` mặc định).
+- Có thể đổi `--rag_score_threshold` (ví dụ `0.25`, `0.35`, `0.60`) và `--output_dir` để tái hợp thành `P2` (`router_rag`) cùng toàn bộ 16 tệp CSV/JSONL/`report_5way.md` chỉ trong vài giây trên CPU mà không cần chạy lại GPU.
 
 #### Thử nghiệm suy luận ngắn cho RAG (`--rag_reasoning`, tái sử dụng `.retrieval.jsonl` cũ)
 

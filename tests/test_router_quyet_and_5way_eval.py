@@ -425,6 +425,132 @@ class TestEvaluate5Way(unittest.TestCase):
                 self.assertEqual(r1[f"correct_{s}"], r2[f"correct_{s}"])
                 self.assertEqual(r1[f"total_tokens_{s}"], r2[f"total_tokens_{s}"])
 
+    def test_router_escalate_threshold_shared_calibration_and_validation(self) -> None:
+        # Build minimal 2-question maps covering both promotion (LOW->MEDIUM) and demotion (MEDIUM->LOW)
+        r_map = {
+            "q1": {
+                "id": "q1",
+                "difficulty": "Easy",
+                "route_label": "LOW",
+                "confidence": 0.50,
+                "probabilities": {"LOW": 0.50, "MEDIUM": 0.40, "HIGH": 0.10},
+                "prompt_tokens": 50,
+                "completion_tokens": 0,
+                "total_tokens": 50,
+                "latency_sec": 0.1,
+            },
+            "q2": {
+                "id": "q2",
+                "difficulty": "Medium",
+                "route_label": "MEDIUM",
+                "confidence": 0.40,
+                "probabilities": {"LOW": 0.40, "MEDIUM": 0.35, "HIGH": 0.25},
+                "prompt_tokens": 50,
+                "completion_tokens": 0,
+                "total_tokens": 50,
+                "latency_sec": 0.1,
+            },
+        }
+        z_map = {
+            "q1": {"id": "q1", "difficulty": "Easy", "gold_answer": "A", "pred_answer": "B", "prompt_tokens": 100, "completion_tokens": 5, "latency_sec": 0.2},
+            "q2": {"id": "q2", "difficulty": "Medium", "gold_answer": "A", "pred_answer": "A", "prompt_tokens": 100, "completion_tokens": 5, "latency_sec": 0.2},
+        }
+        c_map = {
+            "q1": {"id": "q1", "difficulty": "Easy", "gold_answer": "A", "pred_answer": "A", "prompt_tokens": 120, "completion_tokens": 80, "latency_sec": 1.0},
+            "q2": {"id": "q2", "difficulty": "Medium", "gold_answer": "A", "pred_answer": "B", "prompt_tokens": 120, "completion_tokens": 80, "latency_sec": 1.0},
+        }
+        g_map = {
+            "q1": {"id": "q1", "difficulty": "Easy", "gold_answer": "A", "pred_answer": "A", "top_rerank_score": 0.80, "prompt_tokens": 200, "completion_tokens": 5, "latency_sec": 0.3},
+            "q2": {"id": "q2", "difficulty": "Medium", "gold_answer": "A", "pred_answer": "B", "top_rerank_score": 0.80, "prompt_tokens": 200, "completion_tokens": 5, "latency_sec": 0.3},
+        }
+        ret_map = {
+            "q1": {"id": "q1", "retrieval_latency_sec": 0.4},
+            "q2": {"id": "q2", "retrieval_latency_sec": 0.4},
+        }
+
+        # 1) Threshold 0.35 promotes q1 (1-P(LOW)=0.50 >= 0.35) in BOTH P1 and P2
+        comp_035 = ev.compose_5way(
+            r_map, z_map, c_map, g_map,
+            rag_score_threshold=0.60,
+            router_escalate_threshold=0.35,
+            retrieval_map=ret_map,
+        )
+        by_id_035 = {r["id"]: r for r in comp_035["rows"]}
+        self.assertEqual(by_id_035["q1"]["raw_route_label"], "LOW")
+        self.assertEqual(by_id_035["q1"]["route_label"], "MEDIUM")
+        self.assertAlmostEqual(by_id_035["q1"]["route_escalate_prob"], 0.50, places=6)
+        self.assertEqual(by_id_035["q1"]["p1_source"], "cot")
+        self.assertEqual(by_id_035["q1"]["p2_source"], "rag")
+        self.assertTrue(by_id_035["q1"]["p2_retrieval_called"])
+        self.assertEqual(by_id_035["q2"]["route_label"], "MEDIUM")
+
+        # 2) Threshold 0.70 demotes both q1 (0.50) and q2 (0.60) to LOW in BOTH P1 and P2
+        comp_070 = ev.compose_5way(
+            r_map, z_map, c_map, g_map,
+            rag_score_threshold=0.60,
+            router_escalate_threshold=0.70,
+            retrieval_map=ret_map,
+        )
+        by_id_070 = {r["id"]: r for r in comp_070["rows"]}
+        self.assertEqual(by_id_070["q2"]["raw_route_label"], "MEDIUM")
+        self.assertEqual(by_id_070["q2"]["route_label"], "LOW")
+        self.assertEqual(by_id_070["q2"]["p1_source"], "zeroshot")
+        self.assertEqual(by_id_070["q2"]["p2_source"], "zeroshot")
+        self.assertFalse(by_id_070["q2"]["p2_retrieval_called"])
+
+        # 3) Diagnostics match calibrated counts
+        _, diag_070 = ev.compute_router_diagnostics(comp_070["rows"])
+        self.assertEqual(int(diag_070.iloc[0]["n_low"]), 2)
+        self.assertEqual(int(diag_070.iloc[0]["n_med_high"]), 0)
+
+        # 4) Markdown report reflects shared router threshold
+        rows_035 = comp_035["rows"]
+        pval_mat, stats_df = ev.compute_statistical_tests(rows_035, n_resamples=20, seed=42)
+        kb_df, cutoff_df = ev.compute_kb_coverage_reports(rows_035)
+        dist_df, diag_035 = ev.compute_router_diagnostics(rows_035)
+        md = ev.render_markdown_report(
+            n_common=len(rows_035),
+            rag_score_threshold=0.60,
+            accuracy_df=ev.compute_accuracy_table(rows_035),
+            m2_matrices=ev.compute_all_m2_matrices(rows_035),
+            pval_mat=pval_mat,
+            stats_df=stats_df,
+            kb_cov_df=kb_df,
+            p2_cutoff_df=cutoff_df,
+            router_dist_df=dist_df,
+            router_diag_df=diag_035,
+            pareto_df=ev.compute_cost_pareto(rows_035),
+            oracle_df=ev.compute_oracle_and_complementarity(rows_035),
+            router_escalate_threshold=0.35,
+        )
+        self.assertIn("1 - P(LOW) >= 0.35", md)
+
+        # 5) Validation errors for out-of-range thresholds and missing probabilities
+        for bad_thr in (-0.1, 1.2):
+            with self.assertRaises(ValueError):
+                ev.compose_5way(
+                    r_map, z_map, c_map, g_map,
+                    rag_score_threshold=0.60,
+                    router_escalate_threshold=bad_thr,
+                )
+        r_missing_probs = {"q1": {k: v for k, v in r_map["q1"].items() if k != "probabilities"}, "q2": r_map["q2"]}
+        with self.assertRaises(ValueError):
+            ev.compose_5way(
+                r_missing_probs, z_map, c_map, g_map,
+                rag_score_threshold=0.60,
+                router_escalate_threshold=0.35,
+            )
+
+        # 6) CLI flag parses cleanly
+        parsed = ev.parse_args([
+            "--router_jsonl", "r.jsonl",
+            "--zeroshot_jsonl", "z.jsonl",
+            "--cot_jsonl", "c.jsonl",
+            "--rag_jsonl", "g.jsonl",
+            "--router_escalate_threshold", "0.35",
+        ])
+        self.assertAlmostEqual(parsed.router_escalate_threshold, 0.35)
+
     def test_m2_matrices_invariants_and_tier_summation(self) -> None:
         r_map, z_map, c_map, g_map, ret_map, man_map = self._build_fixture_maps()
         composed = ev.compose_5way(r_map, z_map, c_map, g_map, rag_score_threshold=0.5, retrieval_map=ret_map, manifest_map=man_map)
