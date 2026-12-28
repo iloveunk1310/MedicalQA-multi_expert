@@ -290,6 +290,58 @@ class TestEvaluate5Way(unittest.TestCase):
         self.assertTrue(q5["p2_fallback"])
         self.assertAlmostEqual(q5["latency_router_rag"], 0.1 + 0.4 + 0.2)
 
+    def test_p2_rag_parse_fail_falls_back_to_zeroshot_and_metrics(self) -> None:
+        r_map, z_map, c_map, g_map, ret_map, man_map = self._build_fixture_maps()
+        # Force q3 (MEDIUM, top_rerank=0.70 >= 0.5) to be a RAG parse_fail (None)
+        g_map["q3"] = {**g_map["q3"], "pred_answer": None, "correct": None}
+        # Force q7 (MEDIUM, top_rerank=0.80 >= 0.5) to be an empty-string RAG parse_fail
+        g_map["q7"] = {**g_map["q7"], "pred_answer": "", "correct": None}
+
+        composed = ev.compose_5way(
+            r_map, z_map, c_map, g_map, rag_score_threshold=0.5, retrieval_map=ret_map, manifest_map=man_map
+        )
+        rows = composed["rows"]
+        by_id = {r["id"]: r for r in rows}
+        p2_by_id = {r["id"]: r for r in composed["router_rag_records"]}
+
+        for qid in ("q3", "q7"):
+            row = by_id[qid]
+            rec = p2_by_id[qid]
+            self.assertTrue(row["parse_fail_rag"])
+            self.assertFalse(row["parse_fail_router_rag"])
+            self.assertEqual(row["pred_router_rag"], z_map[qid]["pred_answer"])
+            self.assertEqual(rec["selected_source"], "zeroshot_fallback")
+            self.assertTrue(rec["fallback_triggered"])
+            self.assertEqual(rec["fallback_reason"], "rag_parse_fail")
+            self.assertTrue(row["p2_retrieval_called"])
+            self.assertEqual(
+                row["total_tokens_router_rag"],
+                r_map[qid]["total_tokens"]
+                + g_map[qid]["prompt_tokens"]
+                + g_map[qid]["completion_tokens"]
+                + z_map[qid]["prompt_tokens"]
+                + z_map[qid]["completion_tokens"],
+            )
+            self.assertAlmostEqual(
+                row["latency_router_rag"],
+                r_map[qid]["latency_sec"]
+                + ret_map[qid]["retrieval_latency_sec"]
+                + g_map[qid]["latency_sec"]
+                + z_map[qid]["latency_sec"],
+            )
+
+        # Cutoff metrics exclude rag_parse_fail from n_blocked_by_cutoff (still counted in n_passed_cutoff)
+        _, cutoff_df = ev.compute_kb_coverage_reports(rows)
+        all_cut = cutoff_df[cutoff_df["kb_group"] == "all"].iloc[0]
+        self.assertEqual(all_cut["n_routed_med_high"], 6)
+        self.assertEqual(all_cut["n_blocked_by_cutoff"], 3)  # q4, q5, q6 only
+        self.assertEqual(all_cut["n_passed_cutoff"], 3)      # q3, q7, q8
+
+        # Router diagnostics fallback_count includes both below_rag_threshold (3) and rag_parse_fail (2)
+        _, diag_df = ev.compute_router_diagnostics(rows)
+        p2_diag = diag_df[diag_df["pipeline"] == "router_rag"].iloc[0]
+        self.assertEqual(p2_diag["fallback_count"], 5)
+
     def test_changing_rag_score_threshold_on_cpu_recomputes_p2(self) -> None:
         r_map, z_map, c_map, g_map, ret_map, man_map = self._build_fixture_maps()
         low_t = ev.compose_5way(r_map, z_map, c_map, g_map, rag_score_threshold=0.2, retrieval_map=ret_map, manifest_map=man_map)

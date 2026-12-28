@@ -5,7 +5,7 @@ Composes:
   - S2: cot
   - S3: rag (uncut hybrid_rag with top_rerank_score)
   - S4 (P1): router_cot  (LOW -> 0shot; MEDIUM/HIGH -> CoT, parse_fail -> 0shot)
-  - S5 (P2): router_rag  (LOW -> 0shot; MEDIUM/HIGH -> RAG if top_rerank_score >= T else 0shot)
+  - S5 (P2): router_rag  (LOW -> 0shot; MEDIUM/HIGH -> RAG if top_rerank_score >= T else 0shot, parse_fail -> 0shot)
 
 Outputs CSV reports, composed JSONLs, and report_5way.md into --output_dir.
 """
@@ -336,13 +336,22 @@ def compose_5way(
             p2_pt, p2_ct, p2_tot = r_pt + zs_pt, r_ct + zs_ct, r_tot + zs_tot
             p2_lat = r_lat + zs_lat
         elif top_rerank_f is not None and top_rerank_f >= thr:
-            p2_pred = rag_pred
-            p2_source = "rag"
-            p2_retrieval_called = True
-            p2_fallback = False
-            p2_reason = None
-            p2_pt, p2_ct, p2_tot = r_pt + rag_pt, r_ct + rag_ct, r_tot + rag_tot
-            p2_lat = r_lat + ret_lat + rag_gen_lat
+            if _is_valid_pred(rag_pred):
+                p2_pred = rag_pred
+                p2_source = "rag"
+                p2_retrieval_called = True
+                p2_fallback = False
+                p2_reason = None
+                p2_pt, p2_ct, p2_tot = r_pt + rag_pt, r_ct + rag_ct, r_tot + rag_tot
+                p2_lat = r_lat + ret_lat + rag_gen_lat
+            else:
+                p2_pred = zs_pred
+                p2_source = "zeroshot_fallback"
+                p2_retrieval_called = True
+                p2_fallback = True
+                p2_reason = "rag_parse_fail"
+                p2_pt, p2_ct, p2_tot = r_pt + rag_pt + zs_pt, r_ct + rag_ct + zs_ct, r_tot + rag_tot + zs_tot
+                p2_lat = r_lat + ret_lat + rag_gen_lat + zs_lat
         else:
             p2_pred = zs_pred
             p2_source = "zeroshot_fallback"
@@ -701,8 +710,8 @@ def compute_kb_coverage_reports(rows: list[dict[str, Any]]) -> tuple[pd.DataFram
             )
 
         med_high = [r for r in sub if r["p2_retrieval_called"]]
-        blocked = [r for r in med_high if r["p2_fallback"]]
-        passed = [r for r in med_high if not r["p2_fallback"]]
+        blocked = [r for r in med_high if r["p2_fallback_reason"] == "below_rag_threshold"]
+        passed = [r for r in med_high if r["p2_fallback_reason"] != "below_rag_threshold"]
 
         n_mh = len(med_high)
         n_blk = len(blocked)
