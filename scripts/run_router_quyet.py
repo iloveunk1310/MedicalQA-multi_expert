@@ -1,11 +1,20 @@
-"""Batch complexity router CLI wrapping chinhnc/Quyet-1.2-Small.
+"""Batch complexity & knowledge-sufficiency router CLI wrapping Quyet models.
 
 Usage:
+    # Default: chinhnc/Quyet-1.2-Small (prompt độ phức tạp)
     python scripts/run_router_quyet.py \
         --vm14k_path test/splits/shuffled0/test.jsonl \
         --sample_per_level 0 \
         --results_dir results \
         --model_id chinhnc/Quyet-1.2-Small \
+        --batch_size 16
+
+    # Preset Quyet-1.0-Medium (prompt kết hợp độ phức tạp + đủ kiến thức)
+    python scripts/run_router_quyet.py \
+        --preset quyet-1.0-med \
+        --vm14k_path test/splits/shuffled0/val.jsonl \
+        --sample_per_level 0 \
+        --results_dir results \
         --batch_size 16
 """
 
@@ -29,6 +38,7 @@ from data_loaders import load_vm14k, stratified_sample_by_difficulty
 from prompts import extract_option_pairs
 
 DEFAULT_MODEL_ID = "chinhnc/Quyet-1.2-Small"
+QUYET_1_0_MED_MODEL_ID = "chinhnc/Quyet-1.0-Medium"
 ROUTE_LABELS: tuple[str, ...] = ("LOW", "MEDIUM", "HIGH")
 
 QUYET_QUESTIONS: dict[str, dict[str, Any]] = {
@@ -55,6 +65,92 @@ QUYET_QUESTIONS: dict[str, dict[str, Any]] = {
         },
     }
 }
+
+QUYET_1_0_MED_QUESTIONS: dict[str, dict[str, Any]] = {
+    "complexity": {
+        "type": "choice",
+        "instructions": (
+            "Đánh giá đồng thời độ phức tạp lâm sàng và mức độ đầy đủ kiến thức y khoa "
+            "nội tại để trả lời chính xác câu hỏi trắc nghiệm trên ngay lập tức (0-shot), "
+            "hay cần suy luận từng bước (CoT) hoặc tra cứu tài liệu phác đồ (RAG)."
+        ),
+        "criteria": {
+            "LOW": (
+                "Độ phức tạp thấp VÀ đủ kiến thức nội tại chắc chắn để trả lời trực tiếp: "
+                "câu hỏi định nghĩa, thuật ngữ, kiến thức y khoa nền tảng phổ biến, dữ kiện "
+                "đơn lẻ rõ ràng, không có bẫy phủ định/ngoại trừ phức tạp và không đòi hỏi "
+                "nhớ chi tiết chuyên sâu (liều dùng, ngưỡng số cụ thể, phác đồ chuyên khoa) "
+                "nên có thể chọn đáp án chính xác ngay mà không cần suy luận dài hay tra cứu."
+            ),
+            "MEDIUM": (
+                "Độ phức tạp trung bình HOẶC kiến thức nội tại chưa thật sự chắc chắn: "
+                "câu hỏi có bối cảnh triệu chứng lâm sàng, câu hỏi dạng ngoại trừ/phủ định "
+                "dễ nhầm lẫn, so sánh hướng điều trị/chẩn đoán, hoặc hỏi chi tiết chuyên khoa "
+                "mà trả lời vội dễ sai nên cần suy luận từng bước hoặc đối chiếu tài liệu."
+            ),
+            "HIGH": (
+                "Độ phức tạp cao HOẶC thiếu kiến thức đặc thù có rủi ro sai sót lớn: "
+                "ca lâm sàng nhiều dữ kiện cần suy luận đa bước, chẩn đoán phân biệt nhiều "
+                "bệnh lý, hoặc hỏi chính xác liều lượng thuốc, tương tác thuốc, chống chỉ định, "
+                "tiêu chuẩn phân độ/phác đồ Bộ Y tế cụ thể mà không thể dựa chắc vào trí nhớ "
+                "nội tại đơn thuần."
+            ),
+        },
+    }
+}
+
+PROMPT_REGISTRY: dict[str, dict[str, dict[str, Any]]] = {
+    "complexity": QUYET_QUESTIONS,
+    "quyet1_0_med_knowledge": QUYET_1_0_MED_QUESTIONS,
+}
+
+ROUTER_PRESETS: dict[str, dict[str, str]] = {
+    "quyet-1.2-small": {
+        "model_id": DEFAULT_MODEL_ID,
+        "prompt_mode": "complexity",
+    },
+    "quyet-1.0-med": {
+        "model_id": QUYET_1_0_MED_MODEL_ID,
+        "prompt_mode": "quyet1_0_med_knowledge",
+    },
+}
+
+
+def resolve_router_settings(
+    *,
+    model_id: Optional[str] = None,
+    preset: Optional[str] = None,
+    prompt_mode: str = "auto",
+) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    """Resolve (model_id, prompt_mode, questions_dict) from CLI flags/presets."""
+    preset_cfg = ROUTER_PRESETS.get(preset) if preset else None
+    if preset and preset_cfg is None:
+        raise ValueError(f"Preset không hợp lệ: {preset!r}. Hợp lệ: {sorted(ROUTER_PRESETS)}")
+
+    resolved_model_id = (
+        model_id.strip()
+        if isinstance(model_id, str) and model_id.strip()
+        else (preset_cfg["model_id"] if preset_cfg else DEFAULT_MODEL_ID)
+    )
+
+    if prompt_mode == "auto":
+        if preset_cfg is not None and not (isinstance(model_id, str) and model_id.strip()):
+            resolved_prompt_mode = preset_cfg["prompt_mode"]
+        else:
+            mid_low = resolved_model_id.lower()
+            if "quyet-1.0" in mid_low or "quyet1.0" in mid_low:
+                resolved_prompt_mode = "quyet1_0_med_knowledge"
+            else:
+                resolved_prompt_mode = "complexity"
+    else:
+        resolved_prompt_mode = prompt_mode
+
+    if resolved_prompt_mode not in PROMPT_REGISTRY:
+        raise ValueError(
+            f"prompt_mode không hợp lệ: {resolved_prompt_mode!r}. Hợp lệ: {sorted(PROMPT_REGISTRY)}"
+        )
+
+    return resolved_model_id, resolved_prompt_mode, PROMPT_REGISTRY[resolved_prompt_mode]
 
 
 def _resolve_specialty(item: dict[str, Any]) -> Any:
@@ -289,11 +385,19 @@ def run_router_batch(
     *,
     model_id: str = DEFAULT_MODEL_ID,
     batch_size: int = 16,
+    prompt_mode: str = "auto",
+    questions: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, int]:
-    """Run Quyet complexity classification over items with resume and error isolation."""
+    """Run Quyet routing classification over items with resume and error isolation."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     error_path = out_path.with_suffix(".errors.jsonl")
+
+    resolved_model_id, resolved_prompt_mode, default_questions = resolve_router_settings(
+        model_id=model_id,
+        prompt_mode=prompt_mode,
+    )
+    active_questions = questions if questions is not None else default_questions
 
     done_ids = _load_done_ids(out_path)
     remaining = [it for it in items if it.get("id") not in done_ids]
@@ -301,6 +405,7 @@ def run_router_batch(
         print(f"[RESUME] Bỏ qua {len(done_ids)} câu router đã chạy, còn lại {len(remaining)} câu")
 
     has_predict_many = callable(getattr(model, "predict_many", None))
+    warned_many_fallback = False
     n_ok = 0
     n_err = 0
 
@@ -313,7 +418,7 @@ def run_router_batch(
             if has_predict_many:
                 try:
                     t0 = time.perf_counter()
-                    payload = [{"state": st, "questions": QUYET_QUESTIONS} for st in states]
+                    payload = [{"state": st, "questions": active_questions} for st in states]
                     responses = list(model.predict_many(payload))
                     per_lat = (time.perf_counter() - t0) / max(1, len(batch))
                     if len(responses) != len(batch):
@@ -322,19 +427,22 @@ def run_router_batch(
                         )
                     batch_pairs = [(it, resp, per_lat) for it, resp in zip(batch, responses)]
                     used_many = True
-                except Exception:
+                except Exception as exc:
+                    if not warned_many_fallback:
+                        print(f"[WARN] predict_many fallback sang predict từng câu: {exc}")
+                        warned_many_fallback = True
                     _clear_cuda_cache()
 
             if not used_many:
                 for it, st in zip(batch, states):
                     t0 = time.perf_counter()
                     try:
-                        resp = model.predict(st, QUYET_QUESTIONS)
+                        resp = model.predict(st, active_questions)
                         lat = time.perf_counter() - t0
                         batch_pairs.append((it, resp, lat))
                     except Exception as exc:
                         _clear_cuda_cache()
-                        _log_error_record(error_path, it.get("id"), model_id, exc)
+                        _log_error_record(error_path, it.get("id"), resolved_model_id, exc)
                         n_err += 1
 
             for it, resp, lat in batch_pairs:
@@ -351,13 +459,14 @@ def run_router_batch(
                         "prompt_tokens": parsed["prompt_tokens"],
                         "completion_tokens": parsed["completion_tokens"],
                         "total_tokens": parsed["total_tokens"],
-                        "model": model_id,
+                        "model": resolved_model_id,
+                        "prompt_mode": resolved_prompt_mode,
                     }
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")
                     f.flush()
                     n_ok += 1
                 except Exception as exc:
-                    _log_error_record(error_path, it.get("id"), model_id, exc)
+                    _log_error_record(error_path, it.get("id"), resolved_model_id, exc)
                     n_err += 1
 
     return {"skipped": len(done_ids), "succeeded": n_ok, "failed": n_err, "total": len(items)}
@@ -365,12 +474,31 @@ def run_router_batch(
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Chạy định tuyến độ phức tạp theo lô bằng mô hình quyết định hiệu chuẩn Quyet-1.2-Small."
+        description="Chạy định tuyến độ phức tạp & mức độ đủ kiến thức theo lô bằng mô hình Quyet."
     )
     ap.add_argument("--vm14k_path", default="test/splits/shuffled0/test.jsonl")
     ap.add_argument("--results_dir", default="results")
     ap.add_argument("--output_path", default=None)
-    ap.add_argument("--model_id", default=DEFAULT_MODEL_ID)
+    ap.add_argument(
+        "--preset",
+        choices=sorted(ROUTER_PRESETS.keys()),
+        default=None,
+        help="Chọn nhanh cấu hình model + prompt (quyet-1.2-small | quyet-1.0-med).",
+    )
+    ap.add_argument(
+        "--model_id",
+        default=None,
+        help=f"HF model ID (mặc định theo --preset, hoặc {DEFAULT_MODEL_ID}).",
+    )
+    ap.add_argument(
+        "--prompt_mode",
+        choices=["auto", *sorted(PROMPT_REGISTRY.keys())],
+        default="auto",
+        help=(
+            "Bộ prompt câu hỏi cho Quyet: 'auto' tự dùng 'quyet1_0_med_knowledge' cho Quyet-1.0 "
+            "(kết hợp độ phức tạp + đủ kiến thức) và 'complexity' cho các model còn lại."
+        ),
+    )
     ap.add_argument("--device", default="auto")
     ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument(
@@ -387,6 +515,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
+    model_id, prompt_mode, questions = resolve_router_settings(
+        model_id=args.model_id,
+        preset=args.preset,
+        prompt_mode=args.prompt_mode,
+    )
     items = load_vm14k(args.vm14k_path)
     if args.sample_per_level > 0:
         items = stratified_sample_by_difficulty(
@@ -401,18 +534,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     out_path = (
         Path(args.output_path)
         if args.output_path
-        else build_router_output_path(Path(args.results_dir), args.model_id, args.run_tag)
+        else build_router_output_path(Path(args.results_dir), model_id, args.run_tag)
     )
-    print(f"[ROUTER QUYET] model={args.model_id} items={len(items)} batch_size={args.batch_size} out={out_path}")
+    print(
+        f"[ROUTER QUYET] model={model_id} prompt_mode={prompt_mode} "
+        f"items={len(items)} batch_size={args.batch_size} out={out_path}"
+    )
 
-    model = load_quyet_model(args.model_id, device=args.device)
+    model = load_quyet_model(model_id, device=args.device)
     try:
         stats = run_router_batch(
             items,
             model,
             out_path,
-            model_id=args.model_id,
+            model_id=model_id,
             batch_size=args.batch_size,
+            prompt_mode=prompt_mode,
+            questions=questions,
         )
         print(f"[DONE] {stats}")
         return 0 if stats["failed"] == 0 else 1

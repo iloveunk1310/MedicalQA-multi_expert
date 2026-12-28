@@ -213,20 +213,29 @@ mkdir -p "$OUT_DIR"
 
 *(Trong Python cell trước đó: `from google.colab import drive; drive.mount('/content/drive')`.)*
 
-### Pha 1 — Chạy Router `chinhnc/Quyet-1.2-Small`
+### Pha 1 — Chạy Router (`Quyet-1.2-Small` hoặc `Quyet-1.0-Medium`)
 
 ```bash
 pip install -q "quyet[student]>=1.2.0"
 
+# Cách 1: chinhnc/Quyet-1.2-Small (mặc định, prompt độ phức tạp)
 python scripts/run_router_quyet.py \
+    --preset quyet-1.2-small \
     --vm14k_path test/splits/shuffled0/test.jsonl \
     --sample_per_level 0 \
     --results_dir "$OUT_DIR" \
-    --model_id chinhnc/Quyet-1.2-Small \
+    --batch_size 16
+
+# Cách 2: chinhnc/Quyet-1.0-Medium (cùng họ Qwen3.5, prompt riêng kết hợp độ phức tạp + đủ kiến thức)
+python scripts/run_router_quyet.py \
+    --preset quyet-1.0-med \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --results_dir "$OUT_DIR" \
     --batch_size 16
 ```
 
-- Đầu ra: `$OUT_DIR/vm14k_router_quyet1.2-small.jsonl` (tự resume nếu chạy lại; tự bỏ qua dòng `[ERROR]`; giải phóng sạch VRAM khi kết thúc).
+- Đầu ra: `$OUT_DIR/vm14k_router_quyet1.2-small.jsonl` hoặc `$OUT_DIR/vm14k_router_quyet1.0-medium.jsonl` (tự resume nếu chạy lại; tự bỏ qua dòng `[ERROR]`; giải phóng sạch VRAM khi kết thúc). Có thể ghi đè prompt bằng `--prompt_mode complexity | quyet1_0_med_knowledge | auto`.
 
 ### Pha 2 & 3 — Chạy 3 chiến lược cơ sở trên `Qwen/Qwen3.5-9B`
 

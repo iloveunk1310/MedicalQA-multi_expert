@@ -29,7 +29,7 @@ class _MockQuyetManyModel:
         return self.responses[: len(payload)]
 
     def predict(self, state: dict, questions: dict) -> dict:
-        self.predict_calls.append(state)
+        self.predict_calls.append({"state": state, "questions": questions})
         if "FAIL_ME" in state.get("question", ""):
             raise RuntimeError("simulated single-item failure")
         return {
@@ -178,6 +178,72 @@ class TestRunRouterQuyet(unittest.TestCase):
             self.assertEqual([e["id"] for e in err_recs], ["q2"])
             valid_done = rq._load_done_ids(out_resume)
             self.assertEqual(valid_done, {"q1", "q3"})
+
+    def test_quyet_1_0_med_preset_and_knowledge_prompt(self) -> None:
+        # 1) --preset quyet-1.0-med resolves model_id + dedicated complexity+knowledge prompt
+        args = rq.parse_args(["--preset", "quyet-1.0-med", "--vm14k_path", "val.jsonl"])
+        model_id, prompt_mode, questions = rq.resolve_router_settings(
+            model_id=args.model_id,
+            preset=args.preset,
+            prompt_mode=args.prompt_mode,
+        )
+        self.assertEqual(model_id, "chinhnc/Quyet-1.0-Medium")
+        self.assertEqual(prompt_mode, "quyet1_0_med_knowledge")
+        self.assertIs(questions, rq.QUYET_1_0_MED_QUESTIONS)
+
+        spec = questions["complexity"]
+        self.assertEqual(spec["type"], "choice")
+        self.assertEqual(set(spec["criteria"].keys()), {"LOW", "MEDIUM", "HIGH"})
+        joined = (spec["instructions"] + " " + " ".join(spec["criteria"].values())).lower()
+        self.assertIn("độ phức tạp", joined)
+        self.assertIn("kiến thức", joined)
+
+        # 2) Passing --model_id chinhnc/Quyet-1.0-Medium with default prompt_mode=auto selects it too
+        m2, pm2, q2 = rq.resolve_router_settings(model_id="chinhnc/Quyet-1.0-Medium")
+        self.assertEqual(m2, "chinhnc/Quyet-1.0-Medium")
+        self.assertEqual(pm2, "quyet1_0_med_knowledge")
+        self.assertIs(q2, rq.QUYET_1_0_MED_QUESTIONS)
+
+        # 3) Default (Quyet-1.2-Small) keeps complexity prompt; explicit override works
+        m3, pm3, q3 = rq.resolve_router_settings()
+        self.assertEqual(m3, "chinhnc/Quyet-1.2-Small")
+        self.assertEqual(pm3, "complexity")
+        self.assertIs(q3, rq.QUYET_QUESTIONS)
+
+        m4, pm4, q4 = rq.resolve_router_settings(
+            preset="quyet-1.0-med", prompt_mode="complexity"
+        )
+        self.assertEqual(m4, "chinhnc/Quyet-1.0-Medium")
+        self.assertEqual(pm4, "complexity")
+        self.assertIs(q4, rq.QUYET_QUESTIONS)
+
+        # 4) Output filename and batch execution pass QUYET_1_0_MED_QUESTIONS & record prompt_mode
+        items = [
+            {
+                "id": "q1",
+                "difficulty_level": "Medium",
+                "medical_topic": ["Cardiology"],
+                "question": "Liều tải clopidogrel trong nhồi máu cơ tim cấp?",
+                "options": ["75 mg", "300-600 mg"],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = rq.build_router_output_path(Path(tmpdir), model_id)
+            self.assertEqual(out_path.name, "vm14k_router_quyet1.0-medium.jsonl")
+            mock_model = _MockQuyetManyModel(fail_many=True)
+            stats = rq.run_router_batch(
+                items,
+                mock_model,
+                out_path,
+                model_id=model_id,
+                prompt_mode=prompt_mode,
+                questions=questions,
+            )
+            self.assertEqual(stats["succeeded"], 1)
+            self.assertIs(mock_model.predict_calls[0]["questions"], rq.QUYET_1_0_MED_QUESTIONS)
+            rec = json.loads(out_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(rec["model"], "chinhnc/Quyet-1.0-Medium")
+            self.assertEqual(rec["prompt_mode"], "quyet1_0_med_knowledge")
 
 
 class TestEvaluate5Way(unittest.TestCase):
