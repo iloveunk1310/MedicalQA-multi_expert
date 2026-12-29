@@ -96,7 +96,9 @@ class MASOrchestrator:
             parse_method = None
             if options:
                 pred_answer, parse_method = parse_mcq_answer(
-                    zs_report.content, valid_letters=list(options.keys())
+                    zs_report.content,
+                    valid_letters=list(options.keys()),
+                    options=options,
                 )
             trace = ExecutionTrace(
                 trace_id=trace_id,
@@ -275,7 +277,9 @@ class MASOrchestrator:
         parse_method = None
         if options:
             pred_answer, parse_method = parse_mcq_answer(
-                verdict.final_answer, valid_letters=list(options.keys())
+                verdict.final_answer,
+                valid_letters=list(options.keys()),
+                options=options,
             )
             if pred_answer is None and cot_report.pred_answer:
                 pred_answer, parse_method = cot_report.pred_answer, "fallback_cot"

@@ -232,7 +232,9 @@ class RAGExpertAgent:
         )
         pred = None
         if options:
-            pred, _ = parse_mcq_answer(res["text"], valid_letters=list(options.keys()))
+            pred, _ = parse_mcq_answer(
+                res["text"], valid_letters=list(options.keys()), options=options
+            )
 
         return (
             ExpertReport(

@@ -258,7 +258,9 @@ def run_vm14k(
             for (item, rr), result in succeeded:
                 valid_letters = _get_valid_letters(item["options"])
                 pred, parse_method = parse_mcq_answer(
-                    result["text"], valid_letters=valid_letters
+                    result["text"],
+                    valid_letters=valid_letters,
+                    options=item["options"],
                 )
                 record = {
                     "id": item.get("id"),
@@ -632,7 +634,9 @@ def run_vm14k_hybrid(
             for (item, filtered_rr, rag_fallback), result in succeeded:
                 valid_letters = _get_valid_letters(item["options"])
                 pred, parse_method = parse_mcq_answer(
-                    result["text"], valid_letters=valid_letters
+                    result["text"],
+                    valid_letters=valid_letters,
+                    options=item["options"],
                 )
                 record = {
                     "id": item.get("id"),

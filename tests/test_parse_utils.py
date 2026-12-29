@@ -43,6 +43,79 @@ class TestParseMcqAnswer(unittest.TestCase):
             ("C", "loose"),
         )
 
+    def test_true_false_option_text_fallback_list_and_dict(self) -> None:
+        cases = [
+            ("Đáp án: S\n", "B"),
+            ("Đáp án: Đ\n", "A"),
+            ("Đáp án: Sai", "B"),
+            ("Đáp án: Đúng.", "A"),
+            ("FINAL ANSWER: S", "B"),
+            ("Đáp án S", "B"),
+            ("Đáp án Đ", "A"),
+            ("S", "B"),
+            ("Đ", "A"),
+        ]
+        option_variants = [
+            ["Đ", "S"],
+            {"A": "Đúng", "B": "Sai"},
+        ]
+        for options in option_variants:
+            for raw, expected in cases:
+                with self.subTest(options=options, raw=raw):
+                    self.assertEqual(
+                        parse_mcq_answer(raw, valid_letters=["A", "B"], options=options),
+                        (expected, "option_text"),
+                    )
+
+    def test_true_false_option_text_reversed_order(self) -> None:
+        options = ["S", "Đ"]
+        self.assertEqual(
+            parse_mcq_answer("Đáp án: S\n", valid_letters=["A", "B"], options=options),
+            ("A", "option_text"),
+        )
+        self.assertEqual(
+            parse_mcq_answer("Đáp án: Đ\n", valid_letters=["A", "B"], options=options),
+            ("B", "option_text"),
+        )
+
+    def test_true_false_letter_tier_keeps_priority(self) -> None:
+        options = ["Đ", "S"]
+        self.assertEqual(
+            parse_mcq_answer("Đáp án: A", valid_letters=["A", "B"], options=options),
+            ("A", "loose"),
+        )
+        self.assertEqual(
+            parse_mcq_answer("Đáp án: B", valid_letters=["A", "B"], options=options),
+            ("B", "loose"),
+        )
+
+    def test_true_false_option_text_safety(self) -> None:
+        self.assertEqual(
+            parse_mcq_answer("Đáp án: S\n", valid_letters=["A", "B"]),
+            (None, "parse_fail"),
+        )
+        self.assertEqual(
+            parse_mcq_answer(
+                "Đáp án: S\n",
+                valid_letters=["A", "B", "C", "D"],
+                options=["A1", "B1", "C1", "D1"],
+            ),
+            (None, "parse_fail"),
+        )
+        for raw in ["Đáp án: Đau bụng", "Đáp án: Sốt cao", "Đáp án Đúng sai vì..."]:
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    parse_mcq_answer(raw, valid_letters=["A", "B"], options=["Đ", "S"]),
+                    (None, "parse_fail"),
+                )
+
+    def test_true_false_cot_multiline_picks_last_match(self) -> None:
+        raw = "Ban đầu tưởng là Sai.\nĐáp án: Sai\nXem xét lại dữ kiện thấy mệnh đề này hoàn toàn chính xác.\nĐáp án: Đ"
+        self.assertEqual(
+            parse_mcq_answer(raw, valid_letters=["A", "B"], options=["Đ", "S"]),
+            ("A", "option_text"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

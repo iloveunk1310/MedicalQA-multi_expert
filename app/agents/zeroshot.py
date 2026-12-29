@@ -36,7 +36,9 @@ class ZeroShotAgent:
                 system_prompt=system_prompt,
             )
             valid_letters = list(options.keys())
-            pred, _ = parse_mcq_answer(res["text"], valid_letters=valid_letters)
+            pred, _ = parse_mcq_answer(
+                res["text"], valid_letters=valid_letters, options=options
+            )
         else:
             res = await self.llm.chat(
                 [{"role": "user", "content": question}],

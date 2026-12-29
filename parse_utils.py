@@ -66,6 +66,114 @@ _BARE_LABEL_WHOLE = re.compile(
 )
 _BARE_START = re.compile(rf"^\s*{_WRAP}{_LETTER}\s*[\.\)]\s+\S")
 
+_TRUE_TOKENS = {"đ", "đúng", "dung", "true", "t"}
+_FALSE_TOKENS = {"s", "sai", "false", "f"}
+_TF_TOKEN = r"(đúng|sai|true|false|đ|s)"
+_TF_STRIP_CHARS = " .,:;()[]{}\"'`*_-–—"
+
+
+def _build_marker_tf_regex(marker: str | None):
+    parts = list(DEFAULT_MARKERS)
+    if marker:
+        m = marker.strip().rstrip(":：").strip()
+        if m:
+            parts.insert(0, r"\s*".join(re.escape(tok) for tok in m.split()))
+    return re.compile(
+        rf"(?:{'|'.join(parts)})\s*{_SEP}\s*{_WRAP}{_TF_TOKEN}{_NOT_WORD}",
+        re.IGNORECASE,
+    )
+
+
+_LOOSE_TF = re.compile(
+    rf"(?:đáp\s*án(?:\s*đúng)?\s*(?:là\s*[:：]?|[:：])"
+    rf"|answer\s*(?:is\s*[:：]?|[:：]))\s*{_WRAP}{_TF_TOKEN}{_NOT_WORD}",
+    re.IGNORECASE,
+)
+_BARE_TF_WHOLE = re.compile(rf"^\s*{_WRAP}{_TF_TOKEN}{_WRAP}[\.\):]?\s*$", re.IGNORECASE)
+_BARE_TF_LABEL_WHOLE = re.compile(
+    rf"^\s*[\*#]*\s*(?:đáp\s*án(?:\s*đúng)?|answer)\s+{_WRAP}{_TF_TOKEN}[\*\)\]\}}\"'`_\.:]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_option_pairs(options) -> list[tuple[str, str]]:
+    if isinstance(options, dict):
+        return [
+            (str(k).strip().upper(), _norm(str(v)).strip())
+            for k, v in options.items()
+        ]
+    seq = list(options)
+    if seq and all(
+        not isinstance(item, (str, bytes))
+        and hasattr(item, "__len__")
+        and len(item) == 2
+        for item in seq
+    ):
+        return [
+            (str(k).strip().upper(), _norm(str(v)).strip())
+            for k, v in seq
+        ]
+    return [
+        (chr(ord("A") + i), _norm(str(v)).strip())
+        for i, v in enumerate(seq)
+    ]
+
+
+def _build_true_false_map(options, valid) -> dict[bool, str] | None:
+    try:
+        pairs = _normalize_option_pairs(options)
+    except TypeError:
+        return None
+    if len(pairs) != 2:
+        return None
+
+    true_letter = None
+    false_letter = None
+    for letter, opt_text in pairs:
+        if valid is not None and letter not in valid:
+            return None
+        norm_opt = _norm(opt_text).strip(_TF_STRIP_CHARS).lower()
+        if norm_opt in _TRUE_TOKENS:
+            true_letter = letter
+        elif norm_opt in _FALSE_TOKENS:
+            false_letter = letter
+        else:
+            return None
+
+    if true_letter is None or false_letter is None or true_letter == false_letter:
+        return None
+    return {True: true_letter, False: false_letter}
+
+
+def _last_tf_match(regex, text, tf_map: dict[bool, str]) -> str | None:
+    letter = None
+    for m in regex.finditer(text):
+        tok = m.group(1).lower()
+        letter = tf_map[tok in _TRUE_TOKENS]
+    return letter
+
+
+def _parse_true_false_option(
+    text: str, tf_map: dict[bool, str], marker: str | None = None
+) -> str | None:
+    letter = _last_tf_match(_build_marker_tf_regex(marker), text, tf_map)
+    if letter:
+        return letter
+
+    letter = _last_tf_match(_LOOSE_TF, text, tf_map)
+    if letter:
+        return letter
+
+    stripped = text.strip()
+    m = _BARE_TF_WHOLE.match(stripped)
+    if m:
+        return tf_map[m.group(1).lower() in _TRUE_TOKENS]
+    m = _BARE_TF_LABEL_WHOLE.match(stripped)
+    if m:
+        return tf_map[m.group(1).lower() in _TRUE_TOKENS]
+
+    return None
+
 
 def _last_valid(regex, text, valid):
     letter = None
@@ -76,8 +184,13 @@ def _last_valid(regex, text, valid):
     return letter
 
 
-def parse_mcq_answer(raw_text, valid_letters=None, marker=None):
-    """Trả về (letter | None, method). method ∈ {"marker","loose","bare","parse_fail"}."""
+def parse_mcq_answer(raw_text, valid_letters=None, marker=None, options=None):
+    """Trả về (letter | None, method).
+
+    method ∈ {"marker", "loose", "bare", "option_text", "parse_fail"}.
+    Tầng "option_text" chỉ chạy fallback khi cả 3 tầng chữ cái thất bại và
+    `options` là câu hỏi Đúng/Sai 2 lựa chọn (vd: ["Đ", "S"], {"A": "Đúng", "B": "Sai"}).
+    """
     text = _norm(raw_text)
     valid = {v.upper() for v in valid_letters} if valid_letters else None
 
@@ -101,12 +214,19 @@ def parse_mcq_answer(raw_text, valid_letters=None, marker=None):
         if m and (valid is None or m.group(1).upper() in valid):
             return m.group(1).upper(), "bare"
 
+    if options is not None:
+        tf_map = _build_true_false_map(options, valid)
+        if tf_map:
+            letter = _parse_true_false_option(text, tf_map, marker=marker)
+            if letter:
+                return letter, "option_text"
+
     return None, "parse_fail"
 
 
-def extract_mcq_answer(raw_text, valid_letters=None, marker=None):
+def extract_mcq_answer(raw_text, valid_letters=None, marker=None, options=None):
     """Tương thích ngược với bản cũ: chỉ trả về chữ cái (hoặc None)."""
-    return parse_mcq_answer(raw_text, valid_letters, marker)[0]
+    return parse_mcq_answer(raw_text, valid_letters, marker, options=options)[0]
 
 
 def split_at_marker(text: str, marker: str | None):
