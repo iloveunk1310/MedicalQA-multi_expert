@@ -361,3 +361,141 @@ python run_pilot.py \
 ```
 
 *(Đổi `--backend local_hf --batch_size 4` nếu không dùng `vllm`; có thể thêm `--rag_score_threshold 0.6` để cắt luôn chunk #2/#3 điểm thấp khỏi prompt.)*
+
+## Ablation Kho Tri Thức KL2026 trên VM14K (A1–A6)
+
+Script `scripts/assemble_kl2026_kb.py` tái sử dụng trực tiếp các vector `float32[N, 768]` `IndexFlatIP` (`IxFI`) của kho hiện tại (`data/kb`) và kho khóa trước (`2026_KL_CTTT3_08/src/data/indices`) **thuần trên CPU (0 giây GPU, ~2–3 phút)**, xuất ra thư mục riêng mà không đụng tới `data/kb/`.
+
+### Bảng đối chiếu 6 biến thể KB (`A1`–`A6`)
+
+| Mã | Tên biến thể | Nguồn thành phần | Docs | Parents | Children | FAISS (`float32`) | Thư mục / Tổng dung lượng | RAM runtime ước tính |
+|---|---|---|---:|---:|---:|---:|---|---:|
+| **A1** | KB gốc 2 nguồn chuẩn | `byt,duocthu` | `2.126` | `16.456` | `30.674` | `89,87 MB` | `data/kb_a1_byt_dt` (~200 MB) | ~0,5 GB |
+| **A2** | KB hiện tại 3 nguồn | `byt,duocthu,vimedaqa` (`data/kb`) | `4.061` | `33.984` | `49.530` | `145,11 MB` | `data/kb` (sẵn có) | ~0,8 GB |
+| **A3** | KL2026 Lâm sàng | `vinmec,drug_monograph` (bỏ 53k biệt dược) | `60.512` | `112.913` | `253.096` | `741,49 MB` | `data/kb_kl2026_clinical` (**1.764,47 MB**)* | ~2,3 GB |
+| **A4** | KL2026 Đầy đủ | `vinmec,drug_monograph,drug_product` | `114.384` | `169.518` | `320.417` | `938,72 MB` | `data/kb_kl2026_full` (~2,2 GB) | ~2,8 GB |
+| **A5** | **Hợp nhất Lâm sàng (khuyến nghị chính)** | `byt,duocthu,vimedaqa` + `vinmec,drug_monograph` | `64.573` | `146.897` | `302.626` | `886,60 MB` | `data/kb_unified_clinical` (**2.044,13 MB**)* | ~2,6 GB |
+| **A6** | Hợp nhất Toàn phần | Đủ 6 nguồn (`base all` + `kl2026 all`) | `118.445` | `203.502` | `369.947` | `1.083,83 MB` | `data/kb_unified_full` (~2,5 GB) | ~3,0 GB |
+
+*\*Số liệu dung lượng thực tế đã dựng trên đĩa (`kb_children.jsonl` ở dạng compact `children_compact=true`: ~68,8 MB cho A3 và ~83,1 MB cho A5). Các bản có nguồn KL2026 tự động đồng bộ **37 từ dừng** của KL2026 (`--bm25-stopwords auto`) giữa chỉ mục BM25 và truy vấn thông qua `bm25_manifest.json`.*
+
+### Bước 1 — Dựng từng biến thể KB trên CPU
+
+Đặt đường dẫn kho chỉ mục khóa trước:
+
+```bash
+export KL_DIR="d:/tai_lieu_hoc (1)/thesis/KL_2026_CTTT3_08_MaNguon/2026_KL_CTTT3_08/src/data/indices"
+# (Có thể thêm --dry-run vào bất kỳ lệnh nào bên dưới để kiểm tra thống kê trước khi ghi tệp)
+
+# A1 — KB gốc 2 nguồn chuẩn (byt, duocthu)
+python scripts/assemble_kl2026_kb.py \
+    --mode base --base-kb-dir data/kb --base-sources byt,duocthu \
+    --out-dir data/kb_a1_byt_dt
+
+# A2 — KB hiện tại 3 nguồn (dùng trực tiếp data/kb, không cần dựng lại)
+
+# A3 — KL2026 Lâm sàng (vinmec, drug_monograph; bỏ drug_product)
+python scripts/assemble_kl2026_kb.py \
+    --mode kl2026 --kl-indices-dir "$KL_DIR" --kl-sources vinmec,drug_monograph \
+    --bm25-stopwords auto --out-dir data/kb_kl2026_clinical
+
+# A4 — KL2026 Đầy đủ (3 nguồn KL2026 — 320.417 children)
+python scripts/assemble_kl2026_kb.py \
+    --mode kl2026 --kl-indices-dir "$KL_DIR" --kl-sources vinmec,drug_monograph,drug_product \
+    --bm25-stopwords auto --out-dir data/kb_kl2026_full
+
+# A5 — Hợp nhất Lâm sàng (khuyến nghị chính — 302.626 children)
+python scripts/assemble_kl2026_kb.py \
+    --mode unified --base-kb-dir data/kb --base-sources byt,duocthu,vimedaqa \
+    --kl-indices-dir "$KL_DIR" --kl-sources vinmec,drug_monograph \
+    --bm25-stopwords auto --out-dir data/kb_unified_clinical
+
+# A6 — Hợp nhất Toàn phần (đủ 6 nguồn — 369.947 children)
+python scripts/assemble_kl2026_kb.py \
+    --mode unified --base-kb-dir data/kb --base-sources byt,duocthu,vimedaqa \
+    --kl-indices-dir "$KL_DIR" --kl-sources vinmec,drug_monograph,drug_product \
+    --bm25-stopwords auto --out-dir data/kb_unified_full
+```
+
+### Bước 2 — Chạy `hybrid_rag` không cutoff để thu `.retrieval.jsonl`
+
+> **Bắt buộc giữ `--rag_context_unit parent`:** các thư mục được xuất bởi `assemble_kl2026_kb.py` dùng `kb_children.jsonl` rút gọn (`children_compact: true`) nên không hỗ trợ `--rag_context_unit child`.
+
+Đặt biến mẫu cho biến thể muốn chạy (lặp lại cho `a1`, `a2`, `a3`, `a4`, `a5`, `a6`):
+
+```bash
+export OUT_DIR="/content/drive/MyDrive/camec_ablation_vm14k"
+export KB_TAG="a5_unified_clin"          # đổi theo biến thể: a1_byt_dt | a2_base | a3_kl_clin | a4_kl_full | a5_unified_clin | a6_unified_full
+export KB_DIR="data/kb_unified_clinical" # A2 dùng "data/kb"
+
+python run_pilot.py \
+    --dataset vm14k --strategy hybrid_rag \
+    --retrieval_mode hybrid --rerank \
+    --rag_context_unit parent \
+    --kb_dir "$KB_DIR" \
+    --index_dir "$KB_DIR/index" \
+    --run_tag "${KB_TAG}_nocut" \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend local_hf \
+    --batch_size 2 --max_tokens 32 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+```
+
+*(Trên Colab L4/A100 có sẵn `vllm`, có thể đổi `--backend vllm --batch_size 64` để tăng tốc sinh LLM.)*
+
+### Bước 3 — Quét lại ngưỡng `t*` riêng từng biến thể & chạy lại Pha 2
+
+Do phân bố điểm `bge-reranker-v2-m3` thay đổi theo kho tri thức (đặc biệt với văn bản KL2026 chữ thường và đã lược 37 từ dừng), **phải** quét lại ngưỡng `t*` riêng cho từng biến thể `A1`–`A6`:
+
+```bash
+# 1) Quét ngưỡng offline (chỉ CPU, tái sử dụng kết quả zeroshot chung)
+python evaluate.py \
+    --results_dir "$OUT_DIR/${KB_TAG}_sweep" \
+    --cutoff_sweep \
+    --sweep_hybrid "$OUT_DIR/vm14k_hybrid_rag-${KB_TAG}_nocut_qwen3.5-9b.jsonl" \
+    --sweep_zeroshot "$OUT_DIR/vm14k_zeroshot_qwen3.5-9b.jsonl" \
+    --dev_ratio 0.2 --seed 42
+
+# 2) Chạy lại Pha 2 sinh LLM với ngưỡng t* chọn từ cutoff_selection.json (không cần retrieve lại)
+python run_pilot.py \
+    --dataset vm14k --strategy hybrid_rag \
+    --retrieval_mode hybrid --rerank \
+    --rag_context_unit parent \
+    --kb_dir "$KB_DIR" \
+    --index_dir "$KB_DIR/index" \
+    --rag_score_threshold <t*> \
+    --run_tag "${KB_TAG}_cut" \
+    --retrieval_cache "$OUT_DIR/vm14k_hybrid_rag-${KB_TAG}_nocut_qwen3.5-9b.retrieval.jsonl" \
+    --vm14k_path test/splits/shuffled0/test.jsonl \
+    --sample_per_level 0 \
+    --model_name qwen3.5-9b \
+    --backend local_hf \
+    --batch_size 2 --max_tokens 32 \
+    --no-enable_thinking \
+    --results_dir "$OUT_DIR"
+```
+
+### Bước 4 — Đối chiếu 5 hệ thống bằng `scripts/evaluate_5way.py`
+
+```bash
+python scripts/evaluate_5way.py \
+    --router_jsonl "$OUT_DIR/vm14k_router_quyet1.0-medium.jsonl" \
+    --zeroshot_jsonl "$OUT_DIR/vm14k_zeroshot_qwen3.5-9b.jsonl" \
+    --cot_jsonl "$OUT_DIR/vm14k_cot_qwen3.5-9b.jsonl" \
+    --rag_jsonl "$OUT_DIR/vm14k_hybrid_rag-${KB_TAG}_nocut_qwen3.5-9b.jsonl" \
+    --retrieval_cache "$OUT_DIR/vm14k_hybrid_rag-${KB_TAG}_nocut_qwen3.5-9b.retrieval.jsonl" \
+    --manifest_json test/splits/split_manifest.json \
+    --router_escalate_threshold 0.35 \
+    --rag_score_threshold <t*> \
+    --output_dir "$OUT_DIR/eval_5way_${KB_TAG}"
+```
+
+### Lưu ý vận hành Google Colab / Kaggle & giới hạn dữ liệu KL2026
+
+- **Đóng gói & nạp từ Google Drive**: Nén từng thư mục KB bằng `tar -cf kb_unified_clinical.tar data/kb_unified_clinical` (không nên nén gzip nặng tốn thời gian vì vector `float32` nén kém), upload lên Google Drive, và giải nén vào ổ đĩa cục bộ Colab `/content/data/` trước khi chạy để tăng tốc đọc I/O.
+- **Giới hạn RAM**: Với `kb_children.jsonl` compact, bản `A5` (~302k children) dùng khoảng `~2,6 GB` RAM và `A6` (~370k children) dùng khoảng `~3,0 GB` RAM khi truy xuất — an toàn trên Colab free (`~12,7 GB` System RAM) và Kaggle CPU/GPU. Sau pha 1, `run_pilot.py` tự giải phóng bộ nhớ retriever trước khi nạp LLM.
+- **Giới hạn văn bản KL2026 đã biết**: Các tệp `.pkl` dựng sẵn của khóa trước đã `lowercase()` và loại bỏ **37 từ dừng tiếng Việt** (`"không"`, `"và"`, `"của"`, `"là"`, `"trước"`, `"sau"`, ...), đồng thời có một số dấu `# #` do tách tiêu đề markdown; điều này có thể ảnh hưởng nhẹ đến điểm Cross-Encoder và câu phủ định. Nhãn nguồn trong `app/agents/rag_expert.py` đã tách riêng `"Cẩm nang Y khoa (Vinmec)"`, `"Chuyên luận Hoạt chất (Thuốc Biệt Dược)"` và `"Danh mục Thuốc đăng ký (Thuốc Biệt Dược)"` để dễ theo dõi tỷ trọng trích dẫn.
+- **Phạm vi đánh giá**: Các biến thể `A3`–`A6` chỉ dùng để đánh giá trên **VM14K** (0% leakage), không dùng cho tập `test` của `ViMedAQA`.

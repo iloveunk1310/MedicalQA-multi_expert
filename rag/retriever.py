@@ -28,6 +28,21 @@ def _load_jsonl_map(path: Path, id_key: str) -> dict[str, dict[str, Any]]:
     return records
 
 
+def _validate_context_unit_compatibility(
+    context_unit: str,
+    children_by_id: Mapping[str, Mapping[str, Any]],
+    kb_dir: Path,
+) -> None:
+    if context_unit != "child" or not children_by_id:
+        return
+    sample = next(iter(children_by_id.values()))
+    if "text_for_dense" not in sample:
+        raise ValueError(
+            f"KB at '{kb_dir}' was built with compact children (missing 'text_for_dense') "
+            "and only supports context_unit='parent'. Pass '--rag_context_unit parent'."
+        )
+
+
 def resolve_candidates_to_contexts(
     candidates: Sequence[tuple[str, float]],
     children_by_id: Mapping[str, Mapping[str, Any]],
@@ -241,6 +256,7 @@ class DenseRetriever(BaseRetriever):
         self.index = faiss.read_index(str(faiss_path))
 
         self.children_by_id = _load_jsonl_map(kb_dir / "kb_children.jsonl", "child_id")
+        _validate_context_unit_compatibility(config.context_unit, self.children_by_id, kb_dir)
         self.parents_by_id = _load_jsonl_map(kb_dir / "kb_parents.jsonl", "parent_id")
 
         n_manifest = self.manifest.get("n_children")
@@ -336,6 +352,7 @@ class HybridRetriever(BaseRetriever):
 
         kb_dir = Path(config.kb_dir)
         self.children_by_id = _load_jsonl_map(kb_dir / "kb_children.jsonl", "child_id")
+        _validate_context_unit_compatibility(config.context_unit, self.children_by_id, kb_dir)
         self.parents_by_id = _load_jsonl_map(kb_dir / "kb_parents.jsonl", "parent_id")
         n_kb_children = len(self.children_by_id)
 

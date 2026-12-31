@@ -517,6 +517,13 @@ def _load_kb_text_map(kb_dir: Path, context_unit: str) -> dict[str, str]:
             if not stripped:
                 continue
             rec = json.loads(stripped)
+            if text_key not in rec:
+                if context_unit == "child":
+                    raise ValueError(
+                        f"KB at '{kb_dir}' uses compact kb_children.jsonl (missing '{text_key}') "
+                        "and only supports context_unit='parent'. Pass '--rag_context_unit parent'."
+                    )
+                raise KeyError(f"Missing required field '{text_key}' in {path}")
             text_map[rec[id_key]] = rec[text_key]
     return text_map
 

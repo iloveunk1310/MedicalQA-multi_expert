@@ -1,5 +1,6 @@
 """Pure-NumPy Okapi BM25 sparse retriever and Vietnamese word-segmented tokenizer."""
 
+from array import array
 from collections import Counter
 import json
 from pathlib import Path
@@ -7,8 +8,6 @@ from typing import Any, Optional, Sequence
 import unicodedata
 
 import numpy as np
-
-from chunking.tokenize_vi import segment_vi
 
 
 def bm25_tokenize_doc(seg_text: str) -> list[str]:
@@ -23,6 +22,8 @@ def bm25_tokenize_query(query: str) -> list[str]:
     """Segment a raw Vietnamese query with underthesea and apply BM25 token normalization."""
     if not query:
         return []
+    from chunking.tokenize_vi import segment_vi
+
     return bm25_tokenize_doc(segment_vi(query))
 
 
@@ -41,6 +42,7 @@ class BM25Index:
         avgdl: Optional[float] = None,
         child_ids: Optional[Sequence[str]] = None,
         manifest: Optional[dict[str, Any]] = None,
+        stopwords: Optional[Sequence[str]] = None,
     ) -> None:
         self.vocab = dict(vocab)
         self.indptr = np.asarray(indptr, dtype=np.int64)
@@ -58,6 +60,12 @@ class BM25Index:
         self.child_ids = list(child_ids) if child_ids is not None else None
         self.manifest = dict(manifest) if manifest is not None else {}
 
+        if stopwords is not None:
+            self.stopwords: frozenset[str] = frozenset(str(w) for w in stopwords if w)
+        else:
+            raw_sw = self.manifest.get("stopwords")
+            self.stopwords = frozenset(str(w) for w in raw_sw if w) if raw_sw else frozenset()
+
         if self.n_docs > 0 and len(self.indptr) > 1:
             df = (self.indptr[1:] - self.indptr[:-1]).astype(np.float64)
             self.idf = np.log(1.0 + (self.n_docs - df + 0.5) / (df + 0.5)).astype(np.float32)
@@ -71,40 +79,61 @@ class BM25Index:
         k1: float = 1.2,
         b: float = 0.75,
         child_ids: Optional[Sequence[str]] = None,
+        stopwords: Optional[Sequence[str]] = None,
     ) -> "BM25Index":
         if child_ids is not None and len(child_ids) != len(docs_tokens):
             raise ValueError(
                 f"child_ids length ({len(child_ids)}) != docs_tokens length ({len(docs_tokens)})."
             )
 
+        sw = frozenset(str(w) for w in stopwords if w) if stopwords else frozenset()
         n_docs = len(docs_tokens)
-        doc_len = np.array([len(toks) for toks in docs_tokens], dtype=np.float32)
-        avgdl = float(doc_len.mean()) if n_docs > 0 else 0.0
+        doc_len = np.zeros(n_docs, dtype=np.float32)
 
-        postings: dict[str, list[tuple[int, float]]] = {}
+        postings_doc: dict[str, array] = {}
+        postings_tf: dict[str, array] = {}
         for doc_i, toks in enumerate(docs_tokens):
             if not toks:
                 continue
-            counts = Counter(toks)
+            if sw:
+                filtered = [t for t in toks if t not in sw]
+                if not filtered:
+                    continue
+                doc_len[doc_i] = float(len(filtered))
+                counts = Counter(filtered)
+            else:
+                doc_len[doc_i] = float(len(toks))
+                counts = Counter(toks)
             for term, cnt in counts.items():
-                postings.setdefault(term, []).append((doc_i, float(cnt)))
+                d_arr = postings_doc.get(term)
+                if d_arr is None:
+                    d_arr = array("i")
+                    t_arr = array("f")
+                    postings_doc[term] = d_arr
+                    postings_tf[term] = t_arr
+                else:
+                    t_arr = postings_tf[term]
+                d_arr.append(doc_i)
+                t_arr.append(float(cnt))
 
-        sorted_terms = sorted(postings.keys())
+        avgdl = float(doc_len.mean()) if n_docs > 0 else 0.0
+        sorted_terms = sorted(postings_doc.keys())
         vocab: dict[str, int] = {term: tid for tid, term in enumerate(sorted_terms)}
 
         indptr = np.zeros(len(sorted_terms) + 1, dtype=np.int64)
-        total_nnz = sum(len(postings[t]) for t in sorted_terms)
+        total_nnz = sum(len(postings_doc[t]) for t in sorted_terms)
         doc_idx = np.empty(total_nnz, dtype=np.int32)
         tf = np.empty(total_nnz, dtype=np.float32)
 
         cursor = 0
         for tid, term in enumerate(sorted_terms):
-            plist = postings[term]
-            end = cursor + len(plist)
+            d_arr = postings_doc.pop(term)
+            t_arr = postings_tf.pop(term)
+            n = len(d_arr)
+            end = cursor + n
             indptr[tid] = cursor
-            for offset, (d_i, freq) in enumerate(plist):
-                doc_idx[cursor + offset] = d_i
-                tf[cursor + offset] = freq
+            doc_idx[cursor:end] = np.frombuffer(d_arr, dtype=np.int32)
+            tf[cursor:end] = np.frombuffer(t_arr, dtype=np.float32)
             cursor = end
         indptr[len(sorted_terms)] = cursor
 
@@ -118,6 +147,7 @@ class BM25Index:
             b=b,
             avgdl=avgdl,
             child_ids=child_ids,
+            stopwords=sw,
         )
 
     def search(self, query_tokens: Sequence[str], k: int = 50) -> list[tuple[int, float]]:
@@ -125,8 +155,15 @@ class BM25Index:
         if self.n_docs == 0 or self.avgdl <= 0.0 or k <= 0 or not query_tokens:
             return []
 
+        if self.stopwords:
+            effective_tokens: Sequence[str] = [tok for tok in query_tokens if tok not in self.stopwords]
+            if not effective_tokens:
+                return []
+        else:
+            effective_tokens = query_tokens
+
         scores = np.zeros(self.n_docs, dtype=np.float32)
-        for tok in query_tokens:
+        for tok in effective_tokens:
             tid = self.vocab.get(tok)
             if tid is None:
                 continue
@@ -186,6 +223,8 @@ class BM25Index:
             "b": self.b,
             "avgdl": self.avgdl,
         }
+        if self.stopwords:
+            manifest["stopwords"] = sorted(self.stopwords)
         if extra_manifest:
             manifest.update(extra_manifest)
         self.manifest = manifest
@@ -249,4 +288,5 @@ class BM25Index:
             avgdl=manifest.get("avgdl"),
             child_ids=child_ids,
             manifest=manifest,
+            stopwords=manifest.get("stopwords"),
         )
