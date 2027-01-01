@@ -83,15 +83,15 @@ models:
     batch_size: 8           # tăng 8-16 nếu VRAM dư dả
     note: "Đối trọng mạnh của qwen, tăng điểm"
     
-  - name: qwen3-30b-a3b
+  - name: gemma-e4b
     backend: local_hf
-    model_id: Qwen/Qwen3-30B-A3B-Instruct-2507   # repo HF chính thức, không gated — không cần HF_TOKEN
+    model_id: google/gemma-4-E4B-it   # repo HF chính thức, không gated — không cần HF_TOKEN
     max_tokens: 1024
     temperature: 0.0
     device: auto
     quantization: null     # bỏ (null) nếu Colab Pro cấp A100/L4 VRAM lớn, muốn giữ bf16 đầy đủ
     batch_size: 8           # tăng 8-16 nếu VRAM dư dả
-    note: "Nặng nhưng rất nhanh, dùng để gán nhãn/đánh giá"
+    note: "nhanh, dùng để so sánh"
     
 
 
