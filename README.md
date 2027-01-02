@@ -2,6 +2,34 @@
 
 Vietnamese Medical QA testbed and MVP web app combining **Complexity Routing**, **Chain-of-Thought (CoT)**, **Hybrid RAG with Rerank Abstain**, **Multi-Agent Judge Debate**, and **FastAPI SSE serving**.
 
+## Key Contributions
+
+- **Vietnamese Medical RAG Corpus (`A5`: `64,573` docs / `146,897` parents / `302,626` children):** Extracted `1,426` Vietnam Ministry of Health clinical guidelines/procedures and `700` National Pharmacopoeia (2018) monographs with section-isolated contextual parent-child chunking and Markdown table-header preservation (`0/688` broken tables), unified with `ViMedAQA (train)` contexts and clinical web sources (`0` GPU seconds CPU assembly in ~3.3 min).
+- **Anti-Leakage 4-Tier OOD Benchmark (`VM14K`):** Cleaned `12,488 → 11,173` questions into `Train (4,474) / Val (1,133) / Test (5,566)` across `9,594` leak groups and `75` specialty clusters, cutting cross-split semantic leakage (`cosine >= 0.85` on mean-centered `ViHealthBERT`) from **`10.90%` (random) to `0.00%`** (`21/21` integrity checks passed).
+- **Hybrid RAG with Calibrated Abstention & Low-VRAM Web Deployment:** Combined `ViHealthBERT` + `BM25` + RRF + `bge-reranker-v2-m3` with model-calibrated cutoff gating (`t* = 0.60` for `Qwen3.5-9B`, `t* = 0.25` for `Gemma-E4B`), served via `FastAPI` + SSE + SQLite WAL within **`2.74 GiB` VRAM** on a 4 GB GPU (`Quadro T1000`).
+
+## Benchmark Results (VM14K OOD Test, N = 5,566)
+
+All runs use greedy decoding (`temperature = 0.0`, Non-Thinking mode). Significance vs. `0-shot` is measured via two-tailed Exact McNemar.
+
+| Model | Method | Overall Acc | $\Delta$ vs 0-shot | Context Acc | Latency / q | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **`Qwen3.5-9B`** | `0-shot` | `67.27%` | — | — | `0.23s` | Baseline |
+| | `CoT` | `69.12%` | `+1.85 pp` | — | `8.31s` | `68` parse fails |
+| | `RAG A2 (t=0.60)` | `67.39%` | `+0.12 pp` | `72.31%` | — | `p = 0.736` (n.s.) |
+| | `RAG A3 (t=0.60)` | `67.73%` | `+0.46 pp` | `72.55%` | — | `p = 0.234` (n.s.) |
+| | **`RAG A5 (t=0.60)`** | **`68.51%`** | **`+1.24 pp`** | **`74.07%`** | **`0.92s`** | **`p = 0.0027`, 9× faster than CoT** |
+| | `P1: Router → 0-shot/CoT` | `69.08%` | `+1.81 pp` | — | `3.63s` | Train-free router, `1` parse fail |
+| | `P2: Router → 0-shot/RAG A5` | `67.88%` | `+0.61 pp` | — | `0.78s` | `p = 0.0428`, 10.6× faster than CoT |
+| **`Gemma-E4B`** | `0-shot` | `59.14%` | — | — | `0.07s` | Baseline |
+| | `RAG A2 (t=0.60)` | `60.06%` | `+0.92 pp` | `66.39%` | — | `p = 0.0138` |
+| | `RAG A3 (t=0.60)` | `60.51%` | `+1.37 pp` | `66.73%` | — | `p = 0.0014` |
+| | **`RAG A5 (t=0.60)`** | **`60.91%`** | **`+1.77 pp`** | **`67.09%`** | **`0.49s`** | **`p = 8.8e-5`, `+4.28 pp` on triggered** |
+| | **`RAG A5 (t*=0.25)`** | **`61.35%`** | **`+2.21 pp`** | — | — | Calibrated lower cutoff |
+
+- **Super-additive multi-source synergy:** Standalone `A2` and `A3` do not beat `0-shot` significantly on `Qwen3.5-9B`, whereas unified `A5` beats `0-shot`, `A2`, and `A3` (`p < 0.01`). When both sources appear in the same prompt (`BOTH_mixed`, `561` questions), accuracy peaks at **`77.36%`** (`Qwen3.5-9B`) and **`71.30%`** (`Gemma-E4B`).
+- **Model-dependent abstention & routing headroom:** Optimal cutoff shifts downward for smaller readers (`t* = 0.60` on `9B` vs. `t* = 0.25` on `E4B`); `Oracle (0-shot + CoT + RAG A5)` reaches **`83.63%`**, motivating learned `Knowledge-Gap` routing in CAMEC.
+
 ## Pipeline Architecture
 
 ```mermaid
