@@ -32,8 +32,11 @@ _WRAP = r"(?:[\*\(\[\{\"'`_]|\s)*"      # bọc quanh chữ cái: **B**, (B), "B
 _LETTER = r"([A-Ha-h])"                   # bỏ I/J: tránh nhầm đại từ tiếng Anh "I"; valid_letters sẽ lọc tiếp
 # Sau chữ cái phải là: (dấu câu/đóng ngoặc/bold)* rồi hết dòng, hoặc mở ngoặc, gạch, hoặc từ nối giải thích.
 # => chặn "FINAL ANSWER: A patient...", "Anh", "Ăn" nhưng vẫn nhận "B.", "**B**", "B (Viêm gan)", "B vì ...".
-_TAIL = (r"(?=[\*\)\]\}\"'`_\.:,;]*[ \t]*"
-         r"(?:\r?\n|$|[\(\[\-–—]|(?:vì|do|bởi|because|since)\b))")
+_TF_TAIL = (r"(?=[\*\)\]\}\"'`_\.:,;]*[ \t]*"
+             r"(?:\r?\n|$|[\(\[\-–—]|(?:vì|do|bởi|because|since)\b))")
+_OPTION_CONT_TAIL = (r"(?=[\*\"'`_]*[\.\)][\*\"'`_]*[ \t]+"
+                     r"(?!(?:sai|không\s+đúng)\s+(?:vì|do|bởi)\b)\S)")
+_TAIL = rf"(?:{_TF_TAIL}|{_OPTION_CONT_TAIL})"
 _NOT_WORD = _TAIL                         # giữ tên cũ cho các regex bên dưới
 _SEP = r"(?:là\s*[:：]?|[:：\-–—])"       # bắt buộc có ':' hoặc 'là' sau marker
 
@@ -79,14 +82,14 @@ def _build_marker_tf_regex(marker: str | None):
         if m:
             parts.insert(0, r"\s*".join(re.escape(tok) for tok in m.split()))
     return re.compile(
-        rf"(?:{'|'.join(parts)})\s*{_SEP}\s*{_WRAP}{_TF_TOKEN}{_NOT_WORD}",
+        rf"(?:{'|'.join(parts)})\s*{_SEP}\s*{_WRAP}{_TF_TOKEN}{_TF_TAIL}",
         re.IGNORECASE,
     )
 
 
 _LOOSE_TF = re.compile(
     rf"(?:đáp\s*án(?:\s*đúng)?\s*(?:là\s*[:：]?|[:：])"
-    rf"|answer\s*(?:is\s*[:：]?|[:：]))\s*{_WRAP}{_TF_TOKEN}{_NOT_WORD}",
+    rf"|answer\s*(?:is\s*[:：]?|[:：]))\s*{_WRAP}{_TF_TOKEN}{_TF_TAIL}",
     re.IGNORECASE,
 )
 _BARE_TF_WHOLE = re.compile(rf"^\s*{_WRAP}{_TF_TOKEN}{_WRAP}[\.\):]?\s*$", re.IGNORECASE)

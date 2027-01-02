@@ -116,6 +116,38 @@ class TestParseMcqAnswer(unittest.TestCase):
             ("A", "option_text"),
         )
 
+    def test_option_text_continuation_positive(self) -> None:
+        valid = ["A", "B", "C", "D"]
+        cases = [
+            ("Đáp án: C. Xơ gan", ("C", "loose")),
+            ("Đáp án: D. Cả ba phản ứng", ("D", "loose")),
+            ("Đáp án: B. Sai", ("B", "loose")),
+            ("Đáp án: (C) Xơ gan", ("C", "loose")),
+            ("Đáp án: **C.** Xơ gan", ("C", "loose")),
+            ("Vậy đáp án đúng là: A. Đ S Đ Đ S", ("A", "loose")),
+            ("FINAL ANSWER: B. Metformin", ("B", "marker")),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_mcq_answer(raw, valid_letters=valid), expected)
+
+    def test_option_text_continuation_cot_and_multi_safety(self) -> None:
+        valid = ["A", "B", "C", "D"]
+        cases = [
+            "Đáp án: A. sai vì bệnh nhân không sốt",
+            "Đáp án: (B) không đúng vì thiếu dữ kiện",
+            "Đáp án: B, C",
+            "Đáp án: A, B, C, D",
+            "FINAL ANSWER: A patient presents with fever",
+            "Đáp án: Không có trong tài liệu",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    parse_mcq_answer(raw, valid_letters=valid),
+                    (None, "parse_fail"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
